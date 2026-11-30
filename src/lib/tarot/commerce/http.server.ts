@@ -1,0 +1,87 @@
+import { randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
+import { z } from 'zod';
+import { InputSchema } from '../contracts';
+import { generateGuardedReading, aiReady } from '../guarded.server';
+import { commerceStore } from './store.server';
+import { acceptPayment, allowance, createOrder, digest, fulfill, publicOrder, same, verifySignature, type Order } from './core.server';
+
+const BASE = '/api/tarot';
+const COOKIE = 'tarot_visitor_v1';
+const noStore = { 'cache-control': 'private, no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' };
+const json = (data: unknown, status = 200, headers: Record<string, string> = {}) => Response.json(data, { status, headers: { ...noStore, ...headers } });
+
+function identity(request: Request, secret: string) {
+  const raw = request.headers.get('cookie')?.split(';').map(x => x.trim()).find(x => x.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1) ?? '';
+  const [id, sig] = raw.split('.');
+  const valid = /^[a-f0-9-]{36}$/.test(id ?? '') && /^[a-f0-9]{64}$/.test(sig ?? '') && same(digest(secret, `visitor:${id}`), sig!);
+  const visitor = valid ? id! : randomUUID();
+  const cookie = `${COOKIE}=${visitor}.${digest(secret, `visitor:${visitor}`)}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax${new URL(request.url).protocol === 'https:' ? '; Secure' : ''}`;
+  // Vercel supplies/overwrites this trusted header; do not accept a body-provided IP.
+  const address = (request.headers.get('x-vercel-forwarded-for') ?? request.headers.get('x-forwarded-for') ?? '').split(',')[0]!.trim();
+  if (!isIP(address)) throw new Error('Nepavyko patvirtinti tinklo. Pabandyk vėliau.');
+  return { owner: digest(secret, `visitor:${visitor}`), network: digest(secret, `network:${address}`), cookie };
+}
+
+export async function commerceHttp(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (!url.pathname.startsWith(`${BASE}/`)) return null;
+  const env = process.env;
+  const live = env['VERCEL_ENV'] === 'production';
+  const qa = !live && env['TAROT_QA'] === 'true';
+  const secret = env['TAROT_IDENTITY_SECRET'];
+  const webhookSecret = env['TAROT_STRIPE_WEBHOOK_SECRET'];
+  if ((!live && !qa) || !secret || !webhookSecret || !env['BLOB_READ_WRITE_TOKEN']) return json({ error: 'Vykdomi techniniai darbai. Pabandyk vėliau.' }, 503);
+  const store = commerceStore(env);
+  const generate = qa
+    ? async () => ({ ok: true as const, reading: { direct: 'BANDOMOJI INTERPRETACIJA. AI užklausa nesiųsta.', story: 'Mokėjimo ir limito patikra.', next: 'Tai bandymo rezultatas.', caution: 'Bandomoji versija.', followups: [] } })
+    : generateGuardedReading;
+  const view = (order: Order) => ({ ...publicOrder(order), ...(!live ? { paymentUrl: null } : {}) });
+  try {
+    if (url.pathname === `${BASE}/webhook`) {
+      if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+      if (Number(request.headers.get('content-length') ?? 0) > 100_000) return json({}, 413);
+      const body = await request.text();
+      if (body.length > 100_000 || !verifySignature(body, request.headers.get('stripe-signature') ?? '', webhookSecret)) return json({ error: 'Invalid signature' }, 400);
+      const id = await acceptPayment(store, JSON.parse(body), live);
+      if (id) {
+        // Persist entitlement first, then cache one interpretation even if the customer never returns.
+        await fulfill(store, id, generate);
+      }
+      return json({ received: true });
+    }
+    const { owner, network, cookie } = identity(request, secret);
+    const headers = { 'set-cookie': cookie };
+    if (url.pathname === `${BASE}/access` && request.method === 'GET') {
+      return json({ remaining: await allowance(store, owner, network), ready: qa || aiReady(env), preview: !live }, 200, headers);
+    }
+    // Every browser mutation is same-origin, JSON-only, and cookie-bound.
+    if (request.method === 'POST' && (request.headers.get('origin') !== url.origin || !request.headers.get('content-type')?.startsWith('application/json'))) return json({ error: 'Invalid origin' }, 403);
+    if (url.pathname === `${BASE}/orders` && request.method === 'POST') {
+      if (!qa && !aiReady(env)) return json({ error: 'Vykdomi techniniai darbai. Pabandyk vėliau.' }, 503, headers);
+      const raw = await request.text();
+      if (raw.length > 5000) return json({}, 413);
+      const { requestId, input } = z.object({ requestId: z.string().uuid(), input: InputSchema }).strict().parse(JSON.parse(raw));
+      const id = digest(secret, `order:${owner}:${requestId}`);
+      const order = await createOrder(store, owner, network, id, input);
+      if (order.state === 'ready') await fulfill(store, id, generate);
+      return json(view((await store.read<Order>(`order/${id}`))!.value), 200, headers);
+    }
+    const match = url.pathname.match(/^\/api\/tarot\/orders\/([a-f0-9]{64})(\/retry)?$/);
+    if (match) {
+      const id = match[1]!;
+      const order = await store.read<Order>(`order/${id}`);
+      if (!order || order.value.owner !== owner) return json({ error: 'Klausimas nerastas šioje naršyklėje.' }, 404, headers);
+      if (match[2]) {
+        if (request.method !== 'POST') return json({}, 405);
+        await fulfill(store, id, generate, true);
+      } else if (request.method !== 'GET') return json({}, 405);
+      return json(view((await store.read<Order>(`order/${id}`))!.value), 200, headers);
+    }
+    return json({}, 404);
+  } catch (e) {
+    // Never log questions, payment payloads, visitor addresses, or credentials.
+    console.warn('TAROT_COMMERCE_REQUEST_FAILED');
+    return json({ error: e instanceof z.ZodError ? 'Patikrink klausimą ir kortas.' : 'Paslauga laikinai nepasiekiama. Klausimo mokėjimas, jei patvirtintas, išsaugotas. Pabandyk dar kartą.' }, e instanceof z.ZodError ? 400 : 503);
+  }
+}

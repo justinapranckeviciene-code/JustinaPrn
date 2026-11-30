@@ -10,6 +10,7 @@ const WalletSchema = z
     pending: z.record(z.object({ reserve: money, started: money })),
     events: z.array(z.object({ at: money, client: z.string().max(128) })).max(1000),
     fault: z.boolean(),
+    usage: z.record(z.object({ requests: money, input: money, output: money })).optional(),
   })
   .strict();
 const WALLET_PATH = "tarot-budget/v1/wallet.json";

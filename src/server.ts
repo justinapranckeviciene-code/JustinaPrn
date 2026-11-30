@@ -47,6 +47,9 @@ function isH3SwallowedErrorBody(body: string): boolean {
 export default {
   async fetch(request: Request, env: unknown, ctx: unknown) {
     try {
+      const { commerceHttp } = await import("./lib/tarot/commerce/http.server");
+      const commerce = await commerceHttp(request);
+      if (commerce) return commerce;
       const handler = await getServerEntry();
       const response = await handler.fetch(request, env, ctx);
       return await normalizeCatastrophicSsrResponse(response);

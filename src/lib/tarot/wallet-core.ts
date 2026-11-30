@@ -16,6 +16,7 @@ export type Wallet = {
   pending: Record<string, { reserve: number; started: number }>;
   events: { at: number; client: string }[];
   fault: boolean;
+  usage?: Record<string, { requests: number; input: number; output: number }> | undefined;
 };
 export const emptyWallet = (): Wallet => ({
   version: 1,
@@ -82,4 +83,11 @@ export function settle(wallet: Wallet, id: string, charge: number, now = new Dat
   wallet.spent[month] = (wallet.spent[month] ?? 0) + charge;
   delete wallet.pending[id];
   return true;
+}
+
+// Standard provider price; reserve still uses the larger input ceiling.
+// EUR remains a conservative estimate at the existing FX/tax ceiling, not an invoice total.
+export function usageChargeMicroEur(input: number, output: number): number {
+  if (![input, output].every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error('Invalid usage');
+  return Math.ceil((input * 10 + output * OUTPUT_USD_PER_MILLION) * EUR_PER_USD_CEILING);
 }
