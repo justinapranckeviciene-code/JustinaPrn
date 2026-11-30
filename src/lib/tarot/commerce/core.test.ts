@@ -1,0 +1,116 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createOrder, allowance, acceptPayment, fulfill, digest, verifySignature, PAYMENT_LINK_ID, type Order } from './core.server';
+import type { Store } from './store.server';
+import { usageChargeMicroEur, chargeMicroEur } from '../wallet-core';
+
+class Conflict extends Error {}
+function memory(): Store {
+  const records = new Map<string, { value: unknown; revision: number }>();
+  return {
+    async read<T>(key: string) { const r = records.get(key); return r ? { value: structuredClone(r.value) as T, etag: String(r.revision) } : null; },
+    async write(key, value, etag) {
+      const old = records.get(key);
+      if (old ? etag !== String(old.revision) : etag !== undefined) throw new Conflict();
+      records.set(key, { value: structuredClone(value), revision: (old?.revision ?? 0) + 1 });
+    },
+    conflict: e => e instanceof Conflict,
+  };
+}
+const owner = digest('test', 'owner');
+const network = digest('test', 'network');
+const id = (n: number) => digest('test', `order-${n}`);
+const input = { question: 'Ar verta keisti darbą?', cards: [{ id: 'major-0' }, { id: 'major-1' }, { id: 'major-2' }] };
+const success = { ok: true as const, reading: { direct: 'Taip.', story: 'Istorija.', next: 'Veik.', caution: 'Apgalvok.', followups: [] } };
+const event = (order: string, overrides: Record<string, unknown> = {}, type = 'checkout.session.completed') => ({
+  type, livemode: true, data: { object: {
+    id: 'cs_live_testing', livemode: true, payment_link: PAYMENT_LINK_ID, mode: 'payment', currency: 'eur', amount_total: 499,
+    client_reference_id: order, payment_status: 'paid', ...overrides,
+  } },
+});
+async function paymentOrder(store: Store) {
+  for (let n = 0; n < 3; n++) await createOrder(store, owner, network, id(n), input);
+  return createOrder(store, owner, network, id(3), input);
+}
+describe('TARO one-question commerce', () => {
+  it('grants exactly 3 free questions; repeats do not consume another allowance', async () => {
+    const store = memory();
+    for (let n = 0; n < 3; n++) expect((await createOrder(store, owner, network, id(n), input)).state).toBe('ready');
+    expect(await allowance(store, owner, network)).toBe(0);
+    expect((await createOrder(store, owner, network, id(0), input)).free).toBe(true);
+    expect((await createOrder(store, owner, network, id(3), input)).state).toBe('payment');
+  });
+  it('retains the server limit after cookie reset or changing IP with the same browser', async () => {
+    const store = memory(); await paymentOrder(store);
+    expect((await createOrder(store, digest('x', 'new-cookie'), network, id(4), input)).state).toBe('payment');
+    expect((await createOrder(store, owner, digest('x', 'new-network'), id(5), input)).state).toBe('payment');
+  });
+  it('parallel requests across server replicas cannot exceed 3 free grants', async () => {
+    const store = memory();
+    const orders = await Promise.all(Array.from({ length: 8 }, (_, n) => createOrder(store, owner, network, id(n), input)));
+    expect(orders.filter(o => o.free)).toHaveLength(3);
+  });
+  it('never treats an unpaid, wrong-price, foreign-product or wrong-mode payment as paid', async () => {
+    const store = memory(); await paymentOrder(store);
+    for (const patch of [{ payment_status: 'unpaid' }, { amount_total: 498 }, { amount_total: 500 }, { currency: 'usd' }, { payment_link: 'soliaris' }, { mode: 'subscription' }, { livemode: false }]) {
+      expect(await acceptPayment(store, event(id(3), patch), true)).toBeNull();
+    }
+    expect((await store.read<Order>(`order/${id(3)}`))!.value.state).toBe('payment');
+    const generate = vi.fn(async () => success);
+    await fulfill(store, id(3), generate);
+    expect(generate).not.toHaveBeenCalled();
+  });
+  it('fulfills delayed success; duplicate webhooks and parallel polls deliver a single cached result', async () => {
+    const store = memory(); await paymentOrder(store);
+    expect(await acceptPayment(store, event(id(3), { payment_status: 'unpaid' }), true)).toBeNull();
+    await acceptPayment(store, event(id(3), {}, 'checkout.session.async_payment_succeeded'), true);
+    const generate = vi.fn(async () => success);
+    await Promise.all([fulfill(store, id(3), generate), fulfill(store, id(3), generate)]);
+    await acceptPayment(store, event(id(3)), true); await fulfill(store, id(3), generate, true);
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect((await store.read<Order>(`order/${id(3)}`))!.value.result).toEqual(success);
+  });
+  it('cannot spend the same session on another question', async () => {
+    const store = memory(); await paymentOrder(store);
+    await createOrder(store, owner, network, id(4), input);
+    await acceptPayment(store, event(id(3)), true);
+    expect(await acceptPayment(store, event(id(4)), true)).toBeNull();
+    expect((await store.read<Order>(`order/${id(4)}`))!.value.state).toBe('payment');
+  });
+  it('keeps the paid entitlement after an AI failure and caps explicit retries', async () => {
+    const store = memory(); await paymentOrder(store); await acceptPayment(store, event(id(3)), true);
+    const generate = vi.fn(async () => ({ ok: false as const, error: 'Laikina klaida', retryable: true }));
+    for (let n = 0; n < 5; n++) await fulfill(store, id(3), generate, true);
+    expect(generate).toHaveBeenCalledTimes(3);
+    expect((await store.read<Order>(`order/${id(3)}`))!.value.session).toBe('cs_live_testing');
+  });
+  it('does not overlap a running worker and can recover after its hard deadline', async () => {
+    const store = memory(); await paymentOrder(store); await acceptPayment(store, event(id(3)), true);
+    const old = (await store.read<Order>(`order/${id(3)}`))!;
+    await store.write(`order/${id(3)}`, { ...old.value, state: 'running', started: Date.now(), attempt: 1 }, old.etag);
+    const generate = vi.fn(async () => success);
+    await fulfill(store, id(3), generate, true);
+    expect(generate).not.toHaveBeenCalled();
+    const stuck = (await store.read<Order>(`order/${id(3)}`))!;
+    await store.write(`order/${id(3)}`, { ...stuck.value, started: Date.now() - 241000 }, stuck.etag);
+    await fulfill(store, id(3), generate, true);
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect((await store.read<Order>(`order/${id(3)}`))!.value.state).toBe('done');
+  });
+  it('binds the question and cards to the saved order', async () => {
+    const store = memory(); await createOrder(store, owner, network, id(0), input);
+    await expect(createOrder(store, owner, network, id(0), { ...input, question: 'Kitas klausimas' })).rejects.toThrow('mismatch');
+  });
+  it('rejects tampering, missing signatures, and replayed/old webhook timestamps', () => {
+    const body = JSON.stringify(event(id(3))); const now = 1796050000000; const t = now / 1000;
+    const signature = `t=${t},v1=${digest('secret', `${t}.${body}`)}`;
+    expect(verifySignature(body, signature, 'secret', now)).toBe(true);
+    expect(verifySignature(body + ' ', signature, 'secret', now)).toBe(false);
+    expect(verifySignature(body, signature, 'secret', now + 301000)).toBe(false);
+    expect(verifySignature(body, '', 'secret', now)).toBe(false);
+    expect(verifySignature(body, signature, 'different-secret', now)).toBe(false);
+  });
+  it('accounts standard token prices below the conservative pre-request reserve', () => {
+    expect(usageChargeMicroEur(1000, 1000)).toBe(90000);
+    expect(usageChargeMicroEur(1000, 1000)).toBeLessThan(chargeMicroEur(1000, 1000));
+  });
+});

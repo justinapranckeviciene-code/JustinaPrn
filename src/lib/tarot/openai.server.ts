@@ -120,6 +120,10 @@ export async function callDirectOpenAI(
           ev.type === "response.incomplete" ||
           ev.type === "error"
         ) {
+          const usage = ev.response?.usage;
+          if (usage && Number.isSafeInteger(usage.input_tokens) && usage.input_tokens >= 0 &&
+              Number.isSafeInteger(usage.output_tokens) && usage.output_tokens >= 0)
+            await options.onUsage?.(usage);
           await reader.cancel().catch(() => {});
           return { ok: false, error: "AI nepavyko sugeneruoti atsakymo.", retryable: true };
         }

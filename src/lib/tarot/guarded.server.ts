@@ -8,6 +8,8 @@ import {
   claim,
   settle,
   chargeMicroEur,
+  usageChargeMicroEur,
+  monthKey,
   inputTokenBound,
   OUTPUT_TOKEN_CEILING,
   PRICE_REVIEW_UNTIL,
@@ -69,10 +71,18 @@ export async function generateGuardedReading(
     const result = await callDirectOpenAI(data, env, fetch, {
       maxOutputTokens: OUTPUT_TOKEN_CEILING,
       async onUsage(usage) {
+        if (accounted) return;
         if (usage.input_tokens > bound || usage.output_tokens > OUTPUT_TOKEN_CEILING) return;
-        accounted = await mutateWallet((wallet) =>
-          settle(wallet, id, chargeMicroEur(usage.input_tokens, usage.output_tokens)),
-        );
+        accounted = await mutateWallet((wallet) => {
+          const settled = settle(wallet, id, usageChargeMicroEur(usage.input_tokens, usage.output_tokens));
+          if (settled) {
+            wallet.usage ??= {};
+            const month = monthKey(new Date());
+            const total = wallet.usage[month] ??= { requests: 0, input: 0, output: 0 };
+            total.requests++; total.input += usage.input_tokens; total.output += usage.output_tokens;
+          }
+          return settled;
+        });
       },
     });
     // Unknown/failed requests keep their entire reservation; never refund on a timeout.

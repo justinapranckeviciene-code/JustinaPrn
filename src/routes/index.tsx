@@ -1,10 +1,9 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useServerFn } from "@tanstack/react-start";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { drawCards, cardImageRotation, type DrawnCard } from "@/lib/tarot/deck";
-import { interpretReading, type Reading } from "@/lib/tarot/interpret.functions";
+import { drawCards, cardImageRotation, DECK, SPREAD_POSITIONS, type DrawnCard } from "@/lib/tarot/deck";
+import type { Reading, InterpretResult } from "@/lib/tarot/contracts";
 
 import { getPublicConfig } from "@/lib/public-config.functions";
 
@@ -21,7 +20,7 @@ export const Route = createFileRoute("/")({
       { property: "og:title", content: "mom_justina – atsakymas į tavo klausimą" },
       {
         property: "og:description",
-        content: "Nemokamas trijų kortų Taro ritualas su klasikinėmis Rider–Waite–Smith kortomis.",
+        content: "Pirmi 3 klausimai nemokami, kiekvienas kitas – 4,99 €. Trijų kortų Taro ritualas su klasikinėmis Rider–Waite–Smith kortomis.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
@@ -30,96 +29,115 @@ export const Route = createFileRoute("/")({
   component: Index,
 });
 
-/** Client-side time limit for one interpretation request. */
-const AI_TIMEOUT_MS = 75_000;
-
+type OrderView = {
+  id: string; input: { question: string; cards: { id: string }[] };
+  state: string; free: boolean; paid: boolean; retryable: boolean;
+  paymentUrl: string | null; result?: InterpretResult;
+};
 type AiState =
   | { status: "idle" }
   | { status: "loading" }
   | { status: "done"; reading: Reading }
   | { status: "error"; message: string; retryable: boolean };
 
+async function api<T>(path: string, body?: unknown): Promise<T> {
+  let deviceToken = '';
+  try { deviceToken = localStorage.getItem('tarot-device-v1') ?? ''; } catch { /* cookie remains available */ }
+  const r = await fetch(`/api/tarot/${path}`, {
+    method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin',
+    headers: { ...(deviceToken ? { 'x-tarot-device': deviceToken } : {}), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const value = await r.json();
+  if (r.ok && typeof value.deviceToken === 'string') {
+    try { localStorage.setItem('tarot-device-v1', value.deviceToken); } catch { /* cookie remains available */ }
+  }
+  if (!r.ok) throw new Error(value.error || 'Paslauga laikinai nepasiekiama.');
+  return value as T;
+}
 function Index() {
-  const { coffeeUrl, aiReady } = Route.useLoaderData();
-  const readingsCache = useRef(new Map<string, Reading>());
-  const interpret = useServerFn(interpretReading);
+  const { coffeeUrl } = Route.useLoaderData();
+  const [access, setAccess] = useState<{ remaining: number; ready: boolean; preview: boolean } | null>(null);
   const [question, setQuestion] = useState("");
   const [cards, setCards] = useState<DrawnCard[] | null>(null);
   const [flipped, setFlipped] = useState<boolean[]>([]);
   const [ai, setAi] = useState<AiState>({ status: "idle" });
-  const requestRef = useRef<AbortController | null>(null);
-
+  const [order, setOrder] = useState<OrderView | null>(null);
+  const busy = useRef(false);
+  const requestId = useRef<string | null>(null);
+  const aiReady = access?.ready ?? false;
   const valid = question.trim().length >= 3;
   const allFlipped = cards !== null && flipped.every(Boolean);
 
-  useEffect(() => () => requestRef.current?.abort(), []);
+  function remember(value: OrderView) {
+    setOrder(value);
+    try { localStorage.setItem('tarot-order-v1', value.id); } catch { /* cookies still protect the order */ }
+    if (value.result?.ok) setAi({ status: 'done', reading: value.result.reading });
+    else if (value.state === 'error') setAi({ status: 'error', message: value.result && !value.result.ok ? value.result.error : 'Pabandyk dar kartą.', retryable: value.retryable });
+    else if (['ready', 'running', 'created'].includes(value.state)) setAi({ status: 'loading' });
+    else setAi({ status: 'idle' });
+  }
+  async function refreshAccess() { setAccess(await api('access')); }
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const a = await api<{ remaining: number; ready: boolean; preview: boolean }>('access');
+        if (!active) return;
+        setAccess(a);
+        let saved: string | null = null;
+        try { saved = localStorage.getItem('tarot-order-v1'); } catch { /* storage is optional */ }
+        if (saved && /^[a-f0-9]{64}$/.test(saved)) {
+          const value = await api<OrderView>(`orders/${saved}`);
+          if (!active) return;
+          setQuestion(value.input.question);
+          setCards(value.input.cards.map((c, i) => ({ ...DECK.find(d => d.id === c.id)!, position: SPREAD_POSITIONS[i]! })));
+          setFlipped([true, true, true]);
+          remember(value);
+        }
+      } catch (e) { if (active) setAi({ status: 'error', message: e instanceof Error ? e.message : 'Pabandyk vėliau.', retryable: false }); }
+    })();
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    if (!order || !['payment', 'ready', 'running', 'created'].includes(order.state)) return;
+    let active = true;
+    const timer = setInterval(() => {
+      if (busy.current) return;
+      busy.current = true;
+      void api<OrderView>(`orders/${order.id}`).then(value => {
+        if (active) remember(value);
+      }).catch(() => { /* keep the saved question and resume when connectivity returns */ }).finally(() => { busy.current = false; });
+    }, 5000);
+    return () => { active = false; clearInterval(timer); };
+  }, [order?.id, order?.state]);
 
   function start() {
-    if (!valid) return;
+    if (!valid || busy.current) return;
+    requestId.current = crypto.randomUUID();
+    setOrder(null);
     const drawn = drawCards();
-    setCards(drawn);
-    setFlipped(drawn.map(() => false));
-    setAi({ status: "idle" });
+    setCards(drawn); setFlipped(drawn.map(() => false)); setAi({ status: 'idle' });
   }
-
   async function runInterpretation() {
-    if (!cards || !aiReady || requestRef.current) return;
-    const cacheKey = JSON.stringify([
-      question.trim(),
-      cards.map((c) => [c.id, c.position]),
-    ]);
-    const cached = readingsCache.current.get(cacheKey);
-    if (cached) {
-      setAi({ status: "done", reading: cached });
-      return;
-    }
-    const ctrl = new AbortController();
-    requestRef.current = ctrl;
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      ctrl.abort();
-    }, AI_TIMEOUT_MS);
-    setAi({ status: "loading" });
+    if (!cards || !aiReady || busy.current) return;
+    busy.current = true; setAi({ status: 'loading' });
     try {
-      const r = await interpret({
-        data: {
-          question,
-          cards: cards.map((c) => ({ id: c.id })),
-        },
-        signal: ctrl.signal,
-      });
-      if (requestRef.current !== ctrl) return;
-      if (r.ok) {
-        if (readingsCache.current.size >= 50)
-          readingsCache.current.delete(readingsCache.current.keys().next().value!);
-        readingsCache.current.set(cacheKey, r.reading);
-      }
-      setAi(
-        r.ok
-          ? { status: "done", reading: r.reading }
-          : { status: "error", message: r.error, retryable: r.retryable },
-      );
-    } catch {
-      if (requestRef.current !== ctrl) return;
-      setAi(
-        timedOut
-          ? { status: "error", message: "AI per ilgai neatsakė.", retryable: true }
-          : { status: "error", message: "Nepavyko susisiekti su serveriu.", retryable: true },
-      );
-    } finally {
-      clearTimeout(timer);
-      if (requestRef.current === ctrl) requestRef.current = null;
-    }
+      requestId.current ??= crypto.randomUUID();
+      const value = order?.state === 'error'
+        ? await api<OrderView>(`orders/${order.id}/retry`, {})
+        : await api<OrderView>('orders', { requestId: requestId.current, input: { question, cards: cards.map(c => ({ id: c.id })) } });
+      remember(value);
+      await refreshAccess();
+    } catch (e) {
+      setAi({ status: 'error', message: e instanceof Error ? e.message : 'Nepavyko susisiekti su serveriu.', retryable: true });
+    } finally { busy.current = false; }
   }
-
   function reset() {
-    requestRef.current?.abort();
-    requestRef.current = null;
-    setCards(null);
-    setFlipped([]);
-    setQuestion("");
-    setAi({ status: "idle" });
+    if (busy.current || (order?.paid && order.state !== 'done')) return;
+    setCards(null); setFlipped([]); setQuestion(''); setOrder(null); requestId.current = null; setAi({ status: 'idle' });
+    try { localStorage.removeItem('tarot-order-v1'); } catch { /* optional */ }
+    void refreshAccess().catch(() => {});
   }
 
   return (
@@ -133,15 +151,18 @@ function Index() {
           <div className="ornament mx-auto mt-4 w-40" aria-hidden />
         </header>
 
+        <p className="mt-5 text-center text-sm text-gold">Pirmi 3 klausimai nemokami. Kiekvienas kitas – 4,99 €.</p>
+        {access && <p className="mt-2 text-center text-sm text-muted-foreground">Liko nemokamų klausimų: {access.remaining} iš 3.{access.preview ? ' Bandomoji versija: AI užklausos ir tikri mokėjimai nevykdomi.' : ''}</p>}
         {!aiReady && (
           <p
             role="status"
             className="mt-6 rounded-lg border border-gold/30 bg-card/60 p-3 text-center text-sm text-muted-foreground"
           >
-            Peržiūros versija. Kortas gali ištraukti ir apversti. AI interpretacijos dar ruošiamos.
+            {access ? "Vykdomi techniniai darbai. Pabandyk vėliau." : "Tikrinama klausimų prieiga…"}
           </p>
         )}
 
+        {!cards && ai.status === 'error' && <p role="alert" className="mt-5 text-sm text-destructive">{ai.message}</p>}
         {!cards ? (
           <section className="mt-10 space-y-4">
             <div className="mx-auto flex max-w-xs justify-center -space-x-8" aria-hidden>
@@ -173,7 +194,7 @@ function Index() {
               disabled={!valid}
               onClick={start}
             >
-              PRADĖTI NEMOKAMĄ RITUALĄ
+              IŠTRAUKTI KORTAS
             </Button>
             <p className="text-center text-xs text-muted-foreground">
               Trys kortos iš visos 78 kortų Taro kaladės.
@@ -201,16 +222,24 @@ function Index() {
               </p>
             )}
 
-            {allFlipped && ai.status === "idle" && (
+            {allFlipped && ai.status === "idle" && !order?.paymentUrl && order?.state !== "payment" && (
               <Button
                 className="mt-8 w-full glow tracking-wider"
                 size="lg"
                 onClick={runInterpretation}
                 disabled={!aiReady}
               >
-                {aiReady ? "GAUTI INTERPRETACIJĄ" : "AI INTERPRETACIJOS RUOŠIAMOS"}
+                {aiReady ? (access?.remaining ? "GAUTI NEMOKAMĄ INTERPRETACIJĄ" : "TĘSTI · 4,99 €") : "AI INTERPRETACIJOS RUOŠIAMOS"}
               </Button>
             )}
+            {order?.state === 'payment' && (
+              <div className="mt-8 rounded-xl border border-gold/40 bg-card/60 p-5 text-center" role="status">
+                <p>Nemokami klausimai išnaudoti. Viena interpretacija – 4,99 €.</p>
+                <p className="mt-2 text-sm text-muted-foreground">Klausimas ir kortos išsaugoti. Po patvirtinto apmokėjimo atsakymas bus paruoštas automatiškai. Tai vienkartinis mokėjimas.</p>
+                {order.paymentUrl ? <a href={order.paymentUrl} className="mt-4 inline-flex min-h-12 w-full items-center justify-center rounded-md bg-primary px-5 font-semibold text-primary-foreground">APMOKĖTI 4,99 €</a> : <p className="mt-4 text-sm">Bandomoji versija: tikri mokėjimai išjungti.</p>}
+              </div>
+            )}
+            {order?.paid && ai.status !== 'done' && <p className="mt-4 text-center text-sm text-gold">Apmokėta. Dar kartą mokėti nereikia. Šis mokėjimas skirtas išsaugotam klausimui.</p>}
             {ai.status === "loading" && (
               <div className="mt-8 text-center" role="status">
                 <p className="text-sm text-gold animate-pulse">Skaitomos kortos…</p>
@@ -245,6 +274,7 @@ function Index() {
             <Button
               className="mt-8 h-14 w-full border border-gold/50 text-base font-semibold uppercase tracking-wide shadow-lg shadow-black/20"
               onClick={reset}
+              disabled={ai.status === "loading" || Boolean(order?.paid && order.state !== "done")}
             >
               Užduoti kitą klausimą
             </Button>
