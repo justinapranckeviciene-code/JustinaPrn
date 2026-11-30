@@ -30,7 +30,23 @@ function memoryStore(): LedgerStore & { current: () => ReturnType<typeof emptyWa
   };
 }
 
-describe("shared conservative EUR 30 wallet", () => {
+describe("shared conservative EUR 35 wallet", () => {
+  it("uses the raised cap without clearing accumulated spending", () => {
+    const wallet = emptyWallet();
+    wallet.spent[monthKey(NOW)] = 30_000_000;
+    expect(claim(wallet, "extra", 5_000_000, "a", NOW)).toBe("allowed");
+    expect(wallet.spent[monthKey(NOW)]).toBe(30_000_000);
+    expect(claim(wallet, "over", 1, "b", NOW)).toBe("limit");
+  });
+  it("starts the new month at midnight in Vilnius and retains past spending", () => {
+    const wallet = emptyWallet();
+    wallet.spent["2026-11"] = LIMIT_MICRO_EUR;
+    expect(monthKey(new Date("2026-11-30T21:59:59Z"))).toBe("2026-11");
+    expect(claim(wallet, "before", 100, "a", new Date("2026-11-30T21:59:59Z"))).toBe("limit");
+    expect(monthKey(new Date("2026-11-30T22:00:00Z"))).toBe("2026-12");
+    expect(claim(wallet, "after", 100, "a", new Date("2026-11-30T22:00:00Z"))).toBe("allowed");
+    expect(wallet.spent["2026-11"]).toBe(LIMIT_MICRO_EUR);
+  });
   it("reserves before work and refuses a request that could exceed the cap", () => {
     const wallet = emptyWallet();
     expect(claim(wallet, "one", 18_000_000, "a", NOW)).toBe("allowed");
