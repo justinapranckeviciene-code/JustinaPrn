@@ -92,6 +92,11 @@ export async function fulfill(store: Store, id: string, generate: (input: Input,
   const snapshot = await store.read<Order>(`order/${id}`);
   if (!snapshot) return;
   const execute = await change<Order, boolean>(store, `order/${id}`, () => snapshot.value, order => {
+    // The function's hard duration is 180s; a 240s lock cannot overlap its old worker.
+    if (order.state === 'running' && Date.now() - (order.started ?? order.created) > 240_000) {
+      order.state = 'error';
+      order.result = { ok: false, error: 'Atsakymas nutrūko. Klausimas ir mokėjimas išsaugoti.', retryable: true };
+    }
     if (order.state !== 'ready' && !(retry && order.state === 'error' && order.attempt < 3)) return false;
     if (!order.free && !order.session) return false;
     order.state = 'running'; order.started = Date.now(); order.attempt++; return true;

@@ -83,6 +83,19 @@ describe('TARO one-question commerce', () => {
     expect(generate).toHaveBeenCalledTimes(3);
     expect((await store.read<Order>(`order/${id(3)}`))!.value.session).toBe('cs_live_testing');
   });
+  it('does not overlap a running worker and can recover after its hard deadline', async () => {
+    const store = memory(); await paymentOrder(store); await acceptPayment(store, event(id(3)), true);
+    const old = (await store.read<Order>(`order/${id(3)}`))!;
+    await store.write(`order/${id(3)}`, { ...old.value, state: 'running', started: Date.now(), attempt: 1 }, old.etag);
+    const generate = vi.fn(async () => success);
+    await fulfill(store, id(3), generate, true);
+    expect(generate).not.toHaveBeenCalled();
+    const stuck = (await store.read<Order>(`order/${id(3)}`))!;
+    await store.write(`order/${id(3)}`, { ...stuck.value, started: Date.now() - 241000 }, stuck.etag);
+    await fulfill(store, id(3), generate, true);
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect((await store.read<Order>(`order/${id(3)}`))!.value.state).toBe('done');
+  });
   it('binds the question and cards to the saved order', async () => {
     const store = memory(); await createOrder(store, owner, network, id(0), input);
     await expect(createOrder(store, owner, network, id(0), { ...input, question: 'Kitas klausimas' })).rejects.toThrow('mismatch');

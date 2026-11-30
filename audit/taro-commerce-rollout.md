@@ -3,14 +3,14 @@
 Scope: JustinaPrn / mom-justina-taro only. No Soliaris or year-code site changes.
 
 Implemented:
-- Three lifetime server-enforced free entitlements per signed HttpOnly cookie and hashed IP. Resetting a cookie on the same network, or switching network with the same cookie, does not reset the allowance. Concurrent requests use private Blob compare-and-swap writes.
+- Three lifetime server-enforced free entitlements per signed HttpOnly cookie, signed browser-storage recovery identifier and hashed IP. Resetting a cookie on the same network, or switching network with the same cookie, does not reset the allowance. Concurrent requests use private Blob compare-and-swap writes.
 - A new browser AND a new network cannot be reliably identified as the same person without verified account authentication. Shared networks may share the three free questions. This is a deliberate current limitation, not an identity guarantee.
 - Each immutable question/cards order is cookie-bound. Payment Link client_reference_id is an opaque server-derived 256-bit order id; no question text is transmitted in Stripe URLs.
 - Stripe signed webhook is the only payment authorization path. Require the exact TARO Payment Link, payment mode, paid status, EUR 499 cents total, and matching live/test mode. Soliaris/year payments ignored.
 - Global per-session payment lock plus per-order CAS execution gate prevents payment replay and concurrent duplicate fulfillment. Cache the final reading in private Blob so reloading does not call AI again.
-- Both checkout.session.completed and checkout.session.async_payment_succeeded supported. Unpaid events never fulfill. Failed generation preserves paid entitlement, with up to three explicit attempts. A worker crash after obtaining the execution lock currently requires operational recovery; never automatically replays an ambiguous AI call.
+- Both checkout.session.completed and checkout.session.async_payment_succeeded supported. Unpaid events never fulfill. Failed generation preserves paid entitlement, with up to three explicit attempts. A crashed worker can resume after the 240-second lock outlives the 180-second function duration; retries are capped and a successfully stored reading never regenerates.
 - Existing direct interpretation server function is closed so callers cannot bypass commerce.
-- Production and preview commerce records, cookies and webhook secrets are isolated. Preview requires TAROT_QA=true; uses a visibly marked mock interpretation and does not expose a live checkout link.
+- Production and preview commerce records, cookies and webhook secrets are isolated. Preview namespaces are isolated by a QA run UUID and require TAROT_QA=true; uses a visibly marked mock interpretation and does not expose a live checkout link.
 - Existing 35 EUR budget, historical spending and unknown request holds remain intact. New completions record actual token counts and use the existing conservative FX/tax ceiling with the standard $10 input / $50 output rates. These EUR figures remain estimates, not Stripe revenue or exact OpenAI invoices. Incomplete/failed response events with usage are now also settled.
 
 Required before production promotion:

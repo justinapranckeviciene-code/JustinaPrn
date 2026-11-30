@@ -7,7 +7,8 @@ export interface Store {
 }
 export function commerceStore(env = process.env): Store {
   // Preview never shares customer records or free allowances with production.
-  const namespace = env['VERCEL_ENV'] === 'production' ? 'production' : 'preview';
+  const qaNamespace = env['TAROT_QA_NAMESPACE'];
+  const namespace = env['VERCEL_ENV'] === 'production' ? 'production' : (qaNamespace && /^[a-f0-9-]{36}$/.test(qaNamespace) ? `preview-${qaNamespace}` : 'preview');
   return {
     async read<T>(key: string) {
       if (!/^[a-z]+\/[a-f0-9-]{20,128}$/.test(key)) throw new Error('Invalid record');

@@ -41,12 +41,17 @@ type AiState =
   | { status: "error"; message: string; retryable: boolean };
 
 async function api<T>(path: string, body?: unknown): Promise<T> {
+  let deviceToken = '';
+  try { deviceToken = localStorage.getItem('tarot-device-v1') ?? ''; } catch { /* cookie remains available */ }
   const r = await fetch(`/api/tarot/${path}`, {
     method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin',
-    headers: body === undefined ? {} : { 'content-type': 'application/json' },
+    headers: { ...(deviceToken ? { 'x-tarot-device': deviceToken } : {}), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const value = await r.json();
+  if (r.ok && typeof value.deviceToken === 'string') {
+    try { localStorage.setItem('tarot-device-v1', value.deviceToken); } catch { /* cookie remains available */ }
+  }
   if (!r.ok) throw new Error(value.error || 'Paslauga laikinai nepasiekiama.');
   return value as T;
 }

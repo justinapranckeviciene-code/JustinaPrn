@@ -12,15 +12,19 @@ const noStore = { 'cache-control': 'private, no-store', 'referrer-policy': 'no-r
 const json = (data: unknown, status = 200, headers: Record<string, string> = {}) => Response.json(data, { status, headers: { ...noStore, ...headers } });
 
 function identity(request: Request, secret: string) {
-  const raw = request.headers.get('cookie')?.split(';').map(x => x.trim()).find(x => x.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1) ?? '';
-  const [id, sig] = raw.split('.');
-  const valid = /^[a-f0-9-]{36}$/.test(id ?? '') && /^[a-f0-9]{64}$/.test(sig ?? '') && same(digest(secret, `visitor:${id}`), sig!);
-  const visitor = valid ? id! : randomUUID();
+  const cookieValue = request.headers.get('cookie')?.split(';').map(x => x.trim()).find(x => x.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1) ?? '';
+  const backup = request.headers.get('x-tarot-device') ?? '';
+  const validToken = (raw: string) => {
+    const [id, sig] = raw.split('.');
+    return /^[a-f0-9-]{36}$/.test(id ?? '') && /^[a-f0-9]{64}$/.test(sig ?? '') && same(digest(secret, `visitor:${id}`), sig!) ? id : null;
+  };
+  const visitor = validToken(cookieValue) || validToken(backup) || randomUUID();
+  const deviceToken = `${visitor}.${digest(secret, `visitor:${visitor}`)}`;
   const cookie = `${COOKIE}=${visitor}.${digest(secret, `visitor:${visitor}`)}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax${new URL(request.url).protocol === 'https:' ? '; Secure' : ''}`;
   // Vercel supplies/overwrites this trusted header; do not accept a body-provided IP.
   const address = (request.headers.get('x-vercel-forwarded-for') ?? request.headers.get('x-forwarded-for') ?? '').split(',')[0]!.trim();
   if (!isIP(address)) throw new Error('Nepavyko patvirtinti tinklo. Pabandyk vėliau.');
-  return { owner: digest(secret, `visitor:${visitor}`), network: digest(secret, `network:${address}`), cookie };
+  return { owner: digest(secret, `visitor:${visitor}`), network: digest(secret, `network:${address}`), cookie, deviceToken };
 }
 
 export async function commerceHttp(request: Request): Promise<Response | null> {
@@ -46,14 +50,16 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
       const id = await acceptPayment(store, JSON.parse(body), live);
       if (id) {
         // Persist entitlement first, then cache one interpretation even if the customer never returns.
-        await fulfill(store, id, generate);
+        await fulfill(store, id, generate, true);
+        const final = (await store.read<Order>(`order/${id}`))!.value;
+        if (final.state === 'running' || (final.state === 'error' && final.attempt < 3)) return json({ received: false }, 503);
       }
       return json({ received: true });
     }
-    const { owner, network, cookie } = identity(request, secret);
+    const { owner, network, cookie, deviceToken } = identity(request, secret);
     const headers = { 'set-cookie': cookie };
     if (url.pathname === `${BASE}/access` && request.method === 'GET') {
-      return json({ remaining: await allowance(store, owner, network), ready: qa || aiReady(env), preview: !live }, 200, headers);
+      return json({ deviceToken, remaining: await allowance(store, owner, network), ready: qa || aiReady(env), preview: !live }, 200, headers);
     }
     // Every browser mutation is same-origin, JSON-only, and cookie-bound.
     if (request.method === 'POST' && (request.headers.get('origin') !== url.origin || !request.headers.get('content-type')?.startsWith('application/json'))) return json({ error: 'Invalid origin' }, 403);
@@ -72,6 +78,7 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
       const id = match[1]!;
       const order = await store.read<Order>(`order/${id}`);
       if (!order || order.value.owner !== owner) return json({ error: 'Klausimas nerastas šioje naršyklėje.' }, 404, headers);
+      if (order.value.state === 'ready' || (order.value.state === 'running' && Date.now() - (order.value.started ?? order.value.created) > 240_000)) await fulfill(store, id, generate, true);
       if (match[2]) {
         if (request.method !== 'POST') return json({}, 405);
         await fulfill(store, id, generate, true);
