@@ -34,6 +34,7 @@ type OrderView = {
   state: string; free: boolean; paid: boolean; retryable: boolean;
   paymentUrl: string | null; result?: InterpretResult;
 };
+type Access = { remaining: number; ready: boolean; preview: boolean; authRequired?: boolean; signedIn?: boolean; email?: string };
 type AiState =
   | { status: "idle" }
   | { status: "loading" }
@@ -57,7 +58,10 @@ async function api<T>(path: string, body?: unknown): Promise<T> {
 }
 function Index() {
   const { coffeeUrl } = Route.useLoaderData();
-  const [access, setAccess] = useState<{ remaining: number; ready: boolean; preview: boolean } | null>(null);
+  const [access, setAccess] = useState<Access | null>(null);
+  const [email, setEmail] = useState('');
+  const [loginStatus, setLoginStatus] = useState('');
+  const [loginBusy, setLoginBusy] = useState(false);
   const [question, setQuestion] = useState("");
   const [cards, setCards] = useState<DrawnCard[] | null>(null);
   const [flipped, setFlipped] = useState<boolean[]>([]);
@@ -82,9 +86,25 @@ function Index() {
     let active = true;
     void (async () => {
       try {
-        const a = await api<{ remaining: number; ready: boolean; preview: boolean }>('access');
+        const a = await api<Access>('access');
         if (!active) return;
         setAccess(a);
+        const login = new URLSearchParams(window.location.search).get('login');
+        if (login) {
+          window.history.replaceState(null, '', '/');
+          setLoginStatus(login === 'failed' ? 'Patvirtinimo nuoroda nebegalioja arba jau panaudota. Paprašyk naujos nuorodos čia.' : 'El. paštas patvirtintas.');
+          try {
+            const draft = JSON.parse(sessionStorage.getItem('tarot-login-draft') ?? 'null');
+            sessionStorage.removeItem('tarot-login-draft');
+            if (draft && typeof draft.question === 'string') {
+              setQuestion(draft.question.slice(0, 500));
+              if (Array.isArray(draft.cards) && draft.cards.length === 3 && draft.cards.every((id: unknown) => DECK.some(c => c.id === id))) {
+                setCards(draft.cards.map((id: string, i: number) => ({ ...DECK.find(c => c.id === id)!, position: SPREAD_POSITIONS[i]! })));
+                setFlipped([true, true, true]);
+              }
+            }
+          } catch { /* the saved draft is optional */ }
+        }
         let saved: string | null = null;
         try { saved = localStorage.getItem('tarot-order-v1'); } catch { /* storage is optional */ }
         if (saved && /^[a-f0-9]{64}$/.test(saved)) {
@@ -112,6 +132,20 @@ function Index() {
     return () => { active = false; clearInterval(timer); };
   }, [order?.id, order?.state]);
 
+  async function sendLogin() {
+    if (loginBusy) return;
+    setLoginBusy(true); setLoginStatus('');
+    try {
+      sessionStorage.setItem('tarot-login-draft', JSON.stringify({ question, cards: cards?.map(c => c.id) }));
+      await api('auth/start', { email: email.trim() });
+      setLoginStatus('Patvirtinimo nuoroda išsiųsta į el. paštą. Patikrink ir šlamšto aplanką. Laiške paspausk nuorodą, tada „TĘSTI Į TARO“.');
+    } catch (e) { setLoginStatus(e instanceof Error ? e.message : 'Laiško išsiųsti nepavyko.'); }
+    finally { setLoginBusy(false); }
+  }
+  async function signOut() {
+    if (busy.current || (order?.paid && order.state !== 'done')) return;
+    await api('auth/logout', {}); reset(); await refreshAccess();
+  }
   function start() {
     if (!valid || busy.current) return;
     requestId.current = crypto.randomUUID();
@@ -120,7 +154,7 @@ function Index() {
     setCards(drawn); setFlipped(drawn.map(() => false)); setAi({ status: 'idle' });
   }
   async function runInterpretation() {
-    if (!cards || !aiReady || busy.current) return;
+    if (!cards || !aiReady || busy.current || (access?.authRequired && !access.signedIn && !order)) return;
     busy.current = true; setAi({ status: 'loading' });
     try {
       requestId.current ??= crypto.randomUUID();
@@ -152,7 +186,21 @@ function Index() {
         </header>
 
         <p className="mt-5 text-center text-sm text-gold">Pirmi 3 klausimai nemokami. Kiekvienas kitas – 4,99 €.</p>
-        {access && <p className="mt-2 text-center text-sm text-muted-foreground">Liko nemokamų klausimų: {access.remaining} iš 3.{access.preview ? ' Bandomoji versija: AI užklausos ir tikri mokėjimai nevykdomi.' : ''}</p>}
+        {access && (!access.authRequired || access.signedIn) && <p className="mt-2 text-center text-sm text-muted-foreground">Liko nemokamų klausimų: {access.remaining} iš 3.{access.preview ? ' Bandomoji versija: AI užklausos ir tikri mokėjimai nevykdomi.' : ''}</p>}
+        {access?.authRequired && (
+          <section className="mt-5 rounded-xl border border-gold/30 bg-card/60 p-4 text-sm" aria-label="El. pašto patvirtinimas">
+            {access.signedIn ? <div className="flex items-center justify-between gap-3"><p>El. paštas patvirtintas: {access.email}</p><button className="text-gold underline" onClick={() => void signOut()} disabled={ai.status === 'loading' || Boolean(order?.paid && order.state !== 'done')}>Atsijungti</button></div> : <>
+              <p className="font-display text-xl text-gold">3 nemokami klausimai tavo paskyrai</p>
+              <p className="mt-2 text-muted-foreground">Patvirtink el. paštą paspaudusi gautą nuorodą. Slaptažodžio nereikia. Nemokami klausimai nesikartoja kasdien.</p>
+              <form className="mt-3 space-y-3" onSubmit={e => { e.preventDefault(); void sendLogin(); }}>
+                <label htmlFor="login-email" className="block">Tavo el. paštas</label>
+                <input id="login-email" type="email" autoComplete="email" required maxLength={254} value={email} onChange={e => setEmail(e.target.value)} className="min-h-11 w-full rounded-md border border-border bg-card px-3 text-base" />
+                <Button type="submit" className="w-full" disabled={loginBusy}>{loginBusy ? 'SIUNČIAMA…' : 'GAUTI PATVIRTINIMO NUORODĄ'}</Button>
+              </form>
+            </>}
+            {loginStatus && <p className="mt-3 text-muted-foreground" role="status">{loginStatus}</p>}
+          </section>
+        )}
         {!aiReady && (
           <p
             role="status"
@@ -227,9 +275,9 @@ function Index() {
                 className="mt-8 w-full glow tracking-wider"
                 size="lg"
                 onClick={runInterpretation}
-                disabled={!aiReady}
+                disabled={!aiReady || Boolean(access?.authRequired && !access.signedIn)}
               >
-                {aiReady ? (access?.remaining ? "GAUTI NEMOKAMĄ INTERPRETACIJĄ" : "TĘSTI · 4,99 €") : "AI INTERPRETACIJOS RUOŠIAMOS"}
+                {access?.authRequired && !access.signedIn ? "PIRMIAUSIA PATVIRTINK EL. PAŠTĄ" : aiReady ? (access?.remaining ? "GAUTI NEMOKAMĄ INTERPRETACIJĄ" : "TĘSTI · 4,99 €") : "AI INTERPRETACIJOS RUOŠIAMOS"}
               </Button>
             )}
             {order?.state === 'payment' && (

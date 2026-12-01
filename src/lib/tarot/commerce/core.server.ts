@@ -35,12 +35,20 @@ export async function allowance(store: Store, owner: string, network: string) {
   const [a, b] = await Promise.all([store.read<Quota>(`quota/${owner}`), store.read<Quota>(`quota/${network}`)]);
   return Math.max(0, 3 - Math.max(a?.value.free.length ?? 0, b?.value.free.length ?? 0));
 }
-export async function createOrder(store: Store, owner: string, network: string, id: string, input: Input, now = Date.now()) {
+export async function carryLegacyQuota(store: Store, account: string, visitor: string) {
+  const old = await store.read<Quota>(`quota/${visitor}`);
+  const used = Math.min(3, old?.value.free.length ?? 0);
+  await change<Quota, void>(store, `quota/${account}`, () => ({ free: [], recent: [] }), q => {
+    // Carry only this visitor's previous usage, never the shared network's quota.
+    while (q.free.length < used) q.free.push(`legacy-${q.free.length}`);
+  });
+}
+export async function createOrder(store: Store, owner: string, network: string, id: string, input: Input, now = Date.now(), account = false) {
   const existing = await store.read<Order>(`order/${id}`);
   if (existing) {
     if (existing.value.owner !== owner || JSON.stringify(existing.value.input) !== JSON.stringify(input)) throw new Error('Request mismatch');
     if (existing.value.state !== 'created') return existing.value;
-    const free = await reserveFree(store, network, id) && await reserveFree(store, owner, id);
+    const free = (account || await reserveFree(store, network, id)) && await reserveFree(store, owner, id);
     return change<Order, Order>(store, `order/${id}`, () => existing.value, order => {
       if (order.state === 'created') { order.free = free; order.state = free ? 'ready' : 'payment'; }
       return { ...order };
@@ -55,8 +63,8 @@ export async function createOrder(store: Store, owner: string, network: string, 
   const initial: Order = { id, owner, input, created: now, state: 'created', attempt: 0 };
   // One contender creates the immutable question before quota allocation.
   try { await store.write(`order/${id}`, initial); }
-  catch (e) { if (!store.conflict(e)) throw e; return createOrder(store, owner, network, id, input, now); }
-  const free = await reserveFree(store, network, id) && await reserveFree(store, owner, id);
+  catch (e) { if (!store.conflict(e)) throw e; return createOrder(store, owner, network, id, input, now, account); }
+  const free = (account || await reserveFree(store, network, id)) && await reserveFree(store, owner, id);
   return change<Order, Order>(store, `order/${id}`, () => initial, order => {
     if (order.state === 'created') { order.free = free; order.state = free ? 'ready' : 'payment'; }
     return { ...order };
