@@ -143,7 +143,7 @@ function Index() {
       try { sessionStorage.setItem('tarot-login-draft', JSON.stringify({ question, cards: cards?.map(c => c.id) })); } catch { /* continue with the first-party cookie */ }
       await api('auth/start', { email: email.trim() });
       setEmailSent(true); setLoginCode('');
-      setLoginStatus('Laiškas išsiųstas. Paspausk naujausio laiško nuorodą, nukopijuok atsivėrusiame puslapyje rodomą kodą ir grįžk į šį TARO langą. Jei Gmail slepia laišką, spausk „Rodyti citatą“.');
+      setLoginStatus('Laiškas išsiųstas. Paspausk naujausio laiško nuorodą, nukopijuok atsivėrusiame puslapyje rodomą kodą ir grįžk į šį TARO langą. Jei Gmail slepia laišką, jo apačioje spausk „Rodyti citatą“ arba „…“ — paaiškinimą rasi virš prisijungimo laukelio.');
     } catch (e) { setLoginStatus(e instanceof Error ? e.message : 'Laiško išsiųsti nepavyko.'); }
     finally { setLoginBusy(false); }
   }
@@ -232,6 +232,10 @@ function Index() {
             </> : <>
               <p className="font-display text-xl text-gold">3 nemokami klausimai tavo paskyrai</p>
               <p className="mt-2 text-muted-foreground">Laiške paspausk patvirtinimo nuorodą. Atsivėrusiame puslapyje bus kodas — įvesk jį čia. Prisijungsi šiame lange, taip pat ir „Instagram“. Nemokami klausimai nesikartoja kasdien.</p>
+              <aside className="mt-3 rounded-lg border border-gold/40 bg-card p-3" aria-label="Kaip atidaryti Gmail laišką">
+                <p className="font-medium text-gold">Gmail laiškas atrodo tuščias?</p>
+                <p className="mt-1 text-foreground">Laiško apačioje spausk <strong>„Rodyti citatą“</strong> arba <strong>„…“</strong>. Tada spausk laiške esantį <strong>„Log In“</strong> arba <strong>„Prisijungti“</strong>. Atsidariusiame puslapyje nukopijuok kodą ir įvesk jį šiame TARO lange.</p>
+              </aside>
               {!emailSent ? <form className="mt-3 space-y-3" onSubmit={e => { e.preventDefault(); void sendLogin(); }}>
                 <label htmlFor="login-email" className="block">Tavo el. paštas</label>
                 <input id="login-email" type="email" autoComplete="email" required maxLength={254} value={email} onChange={e => setEmail(e.target.value)} className="min-h-11 w-full rounded-md border border-border bg-card px-3 text-base" />
