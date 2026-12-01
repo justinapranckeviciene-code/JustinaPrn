@@ -34,7 +34,7 @@ type OrderView = {
   state: string; free: boolean; paid: boolean; retryable: boolean;
   paymentUrl: string | null; result?: InterpretResult;
 };
-type Access = { remaining: number; ready: boolean; preview: boolean; authRequired?: boolean; signedIn?: boolean; email?: string };
+type Access = { remaining: number; ready: boolean; preview: boolean; authRequired?: boolean; signedIn?: boolean; email?: string; loginPending?: boolean; testAuth?: boolean };
 type AiState =
   | { status: "idle" }
   | { status: "loading" }
@@ -62,6 +62,8 @@ function Index() {
   const [email, setEmail] = useState('');
   const [loginStatus, setLoginStatus] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
+  const [loginCode, setLoginCode] = useState('');
+  const [emailSent, setEmailSent] = useState(false);
   const [question, setQuestion] = useState("");
   const [cards, setCards] = useState<DrawnCard[] | null>(null);
   const [flipped, setFlipped] = useState<boolean[]>([]);
@@ -89,6 +91,7 @@ function Index() {
         const a = await api<Access>('access');
         if (!active) return;
         setAccess(a);
+        setEmailSent(Boolean(a.loginPending));
         const login = new URLSearchParams(window.location.search).get('login');
         if (login) {
           window.history.replaceState(null, '', '/');
@@ -136,10 +139,22 @@ function Index() {
     if (loginBusy) return;
     setLoginBusy(true); setLoginStatus('');
     try {
-      sessionStorage.setItem('tarot-login-draft', JSON.stringify({ question, cards: cards?.map(c => c.id) }));
+      try { sessionStorage.setItem('tarot-login-draft', JSON.stringify({ question, cards: cards?.map(c => c.id) })); } catch { /* continue with the first-party cookie */ }
       await api('auth/start', { email: email.trim() });
-      setLoginStatus('Patvirtinimo nuoroda išsiųsta į el. paštą. Patikrink ir šlamšto aplanką. Laiške paspausk nuorodą, tada „TĘSTI Į TARO“.');
+      setEmailSent(true); setLoginCode('');
+      setLoginStatus('Laiškas išsiųstas. Paspausk naujausio laiško nuorodą, nukopijuok atsivėrusiame puslapyje rodomą kodą ir grįžk į šį TARO langą. Jei Gmail slepia laišką, spausk „Rodyti citatą“.');
     } catch (e) { setLoginStatus(e instanceof Error ? e.message : 'Laiško išsiųsti nepavyko.'); }
+    finally { setLoginBusy(false); }
+  }
+  async function submitLoginCode() {
+    if (loginBusy || !/^\d{8}$/.test(loginCode)) return;
+    setLoginBusy(true); setLoginStatus('');
+    try {
+      await api('auth/complete', { code: loginCode });
+      try { sessionStorage.removeItem('tarot-login-draft'); } catch { /* optional draft */ }
+      setEmailSent(false); setLoginCode(''); setLoginStatus('Prisijungei šiame TARO lange.');
+      await refreshAccess();
+    } catch (e) { setLoginStatus(e instanceof Error ? e.message : 'Nepavyko patvirtinti kodo.'); }
     finally { setLoginBusy(false); }
   }
   async function signOut() {
@@ -186,17 +201,23 @@ function Index() {
         </header>
 
         <p className="mt-5 text-center text-sm text-gold">Pirmi 3 klausimai nemokami. Kiekvienas kitas – 4,99 €.</p>
-        {access && (!access.authRequired || access.signedIn) && <p className="mt-2 text-center text-sm text-muted-foreground">Liko nemokamų klausimų: {access.remaining} iš 3.{access.preview ? ' Bandomoji versija: AI užklausos ir tikri mokėjimai nevykdomi.' : ''}</p>}
+        {access && (!access.authRequired || access.signedIn) && <p className="mt-2 text-center text-sm text-muted-foreground">Liko nemokamų klausimų: {access.remaining} iš 3.</p>}
+        {access?.preview && <p className="mt-3 text-center text-sm text-gold">BANDOMOJI VERSIJA. {access.testAuth ? 'Laiškai imituojami. ' : ''}AI užklausos ir tikri mokėjimai nevykdomi.</p>}
         {access?.authRequired && (
           <section className="mt-5 rounded-xl border border-gold/30 bg-card/60 p-4 text-sm" aria-label="El. pašto patvirtinimas">
             {access.signedIn ? <div className="flex items-center justify-between gap-3"><p>El. paštas patvirtintas: {access.email}</p><button className="text-gold underline" onClick={() => void signOut()} disabled={ai.status === 'loading' || Boolean(order?.paid && order.state !== 'done')}>Atsijungti</button></div> : <>
               <p className="font-display text-xl text-gold">3 nemokami klausimai tavo paskyrai</p>
-              <p className="mt-2 text-muted-foreground">Patvirtink el. paštą paspaudusi gautą nuorodą. Slaptažodžio nereikia. Nemokami klausimai nesikartoja kasdien.</p>
-              <form className="mt-3 space-y-3" onSubmit={e => { e.preventDefault(); void sendLogin(); }}>
+              <p className="mt-2 text-muted-foreground">Laiške paspausk patvirtinimo nuorodą. Atsivėrusiame puslapyje bus kodas — įvesk jį čia. Prisijungsi šiame lange, taip pat ir „Instagram“. Nemokami klausimai nesikartoja kasdien.</p>
+              {!emailSent ? <form className="mt-3 space-y-3" onSubmit={e => { e.preventDefault(); void sendLogin(); }}>
                 <label htmlFor="login-email" className="block">Tavo el. paštas</label>
                 <input id="login-email" type="email" autoComplete="email" required maxLength={254} value={email} onChange={e => setEmail(e.target.value)} className="min-h-11 w-full rounded-md border border-border bg-card px-3 text-base" />
-                <Button type="submit" className="w-full" disabled={loginBusy}>{loginBusy ? 'SIUNČIAMA…' : 'GAUTI PATVIRTINIMO NUORODĄ'}</Button>
-              </form>
+                <Button type="submit" className="w-full" disabled={loginBusy}>{loginBusy ? 'SIUNČIAMA…' : 'GAUTI PATVIRTINIMO LAIŠKĄ'}</Button>
+              </form> : <form className="mt-3 space-y-3" onSubmit={e => { e.preventDefault(); void submitLoginCode(); }}>
+                <label htmlFor="login-code" className="block">Įvesk 8 skaitmenų kodą</label>
+                <input id="login-code" type="text" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{8}" required maxLength={8} value={loginCode} onChange={e => setLoginCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 8))} className="min-h-12 w-full rounded-md border border-border bg-card px-3 text-center font-mono text-2xl tracking-widest" />
+                <Button type="submit" className="w-full" disabled={loginBusy || loginCode.length !== 8}>{loginBusy ? 'TIKRINAMA…' : 'PATVIRTINTI KODĄ IR TĘSTI'}</Button>
+                <button type="button" className="w-full text-gold underline" disabled={loginBusy} onClick={() => { setEmailSent(false); setLoginStatus(''); setLoginCode(''); }}>Siųsti naują laišką arba pakeisti el. paštą</button>
+              </form>}
             </>}
             {loginStatus && <p className="mt-3 text-muted-foreground" role="status">{loginStatus}</p>}
           </section>

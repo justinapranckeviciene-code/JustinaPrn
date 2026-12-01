@@ -1,7 +1,9 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomInt } from 'node:crypto';
 import { z } from 'zod';
-import { digest, carryLegacyQuota } from './core.server';
+import { digest, same, carryLegacyQuota } from './core.server';
 import { change, type Store } from './store.server';
+
+import { qaAuthEnabled, qaAuthRequest } from './qa-auth.server';
 
 type Env = Record<string, string | undefined>;
 const SESSION = 'tarot_account_v1';
@@ -40,6 +42,7 @@ function cookie(req: Request, name: string, value: string, maxAge: number) {
   return `${name}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${new URL(req.url).protocol === 'https:' ? '; Secure' : ''}`;
 }
 export async function authRequest(env: Env, path: string, body?: unknown, token?: string) {
+  if (qaAuthEnabled(env)) return qaAuthRequest(path, body, token);
   const root = env['TAROT_AUTH_URL'];
   const key = env['TAROT_AUTH_PUBLIC_KEY'];
   if (!root || !key || new URL(root).protocol !== 'https:') throw new Error('Auth configuration missing');
@@ -89,16 +92,31 @@ export async function startLogin(req: Request, env: Env, secret: string, store: 
   const verifier = randomBytes(32).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
   const flow = randomBytes(32).toString('hex');
+  const initiator = randomBytes(32).toString('hex');
   await store.write(`authflow/${digest(secret, flow)}`, { used: false, expires: now + 3600000,
+    bridge: { initiator: digest(secret, initiator), attempts: 0, claimed: false },
     sealed: seal({ verifier, email: canonicalEmail(address), visitor, expires: now + 3600000 }, secret) });
   const redirect = `${new URL(req.url).origin}/api/tarot/auth/callback?flow=${flow}`;
   await authRequest(env, `otp?redirect_to=${encodeURIComponent(redirect)}`, {
     email: address, create_user: true, code_challenge: challenge, code_challenge_method: 's256',
   });
-  return cookie(req, PENDING, '', 0);
+  return cookie(req, PENDING, seal({ flow, initiator, expires: now + 3600000 }, secret), 3600);
 }
-type Flow = { used: boolean; expires: number; sealed: string };
-type Staged = { session: Session; email: string; csrf: string; expires: number; visitor?: string };
+type Bridge = { initiator: string; attempts: number; claimed: boolean; codeHash?: string; sealed?: string; expires?: number };
+type Flow = { used: boolean; expires: number; sealed: string; bridge?: Bridge };
+type Staged = { session: Session; email: string; csrf: string; expires: number; visitor?: string; flow?: string; handoffCode?: string };
+type Pending = { flow: string; initiator: string; expires: number };
+function pendingLogin(req: Request, secret: string) {
+  const p = unseal<Pending>(cookieValue(req, PENDING), secret);
+  return p && p.expires > Date.now() && /^[a-f0-9]{64}$/.test(p.flow) && /^[a-f0-9]{64}$/.test(p.initiator) ? p : null;
+}
+export function qaEmailLink(req: Request, env: Env, secret: string) {
+  if (!qaAuthEnabled(env)) throw new Error('Preview only');
+  const pending = pendingLogin(req, secret);
+  if (!pending) throw new Error('Start the test first');
+  return `/api/tarot/auth/callback?flow=${pending.flow}&code=qa-code`;
+}
+export const loginPending = (req: Request, secret: string) => Boolean(pendingLogin(req, secret));
 export async function finishLogin(req: Request, env: Env, secret: string, store: Store) {
   const url = new URL(req.url);
   const flow = url.searchParams.get('flow');
@@ -123,6 +141,16 @@ export async function finishLogin(req: Request, env: Env, secret: string, store:
   const stage = { session: { access: t.access_token, refresh: t.refresh_token, expires: Date.now() + t.expires_in * 1000 },
     email: Email.parse(rawUser.email), csrf: randomBytes(32).toString('hex'), expires: Date.now() + 600000,
     ...(pending.visitor ? { visitor: pending.visitor } : {}) };
+  if (snapshot.value.bridge) {
+    const handoffCode = qaAuthEnabled(env) ? '12345678' : String(randomInt(10000000, 100000000));
+    await change<Flow, void>(store, key, () => snapshot.value, f => {
+      if (!f.bridge || f.bridge.claimed || f.bridge.sealed) throw new Error('Already prepared');
+      f.bridge.codeHash = digest(secret, `handoff:${flow}:${handoffCode}`);
+      f.bridge.sealed = seal(stage, secret); f.bridge.expires = stage.expires;
+    });
+    // Keep the initiating window's cookie, including when email opens in the same browser.
+    return [cookie(req, STAGED, seal({ ...stage, flow, handoffCode }, secret), 600)];
+  }
   return [cookie(req, STAGED, seal(stage, secret), 600), cookie(req, PENDING, '', 0)];
 }
 function staged(req: Request, secret: string) {
@@ -130,13 +158,17 @@ function staged(req: Request, secret: string) {
   if (!value || value.expires < Date.now() || !/^[a-f0-9]{64}$/.test(value.csrf)) throw new Error('Login expired');
   Email.parse(value.email); return value;
 }
-export function loginConfirmation(req: Request, secret: string) {
+export function loginConfirmation(req: Request, secret: string, nonce = '') {
   const stage = staged(req, secret);
   const escape = (text: string) => text.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+  if (stage.flow && stage.handoffCode && /^\d{8}$/.test(stage.handoffCode)) {
+    return `<!doctype html><html lang="lt"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tavo TARO prisijungimo kodas</title><style>body{background:#15121d;color:#eee;font:18px system-ui;margin:0;padding:40px 24px}main{max-width:480px;margin:auto}h1{color:#dac18c}input{box-sizing:border-box;width:100%;text-align:center;letter-spacing:.15em;font:32px monospace;background:#211b2c;color:#dac18c;border:1px solid #dac18c;border-radius:8px;padding:16px}button{width:100%;font:inherit;background:#dac18c;border:0;border-radius:8px;padding:16px;margin-top:16px}p{line-height:1.6;overflow-wrap:anywhere}</style><main><h1>El. paštas patvirtintas</h1><p>${escape(stage.email)}</p><p><strong>Grįžk į tą TARO langą, kuriame įvedei el. paštą.</strong> Jei atėjai iš „Instagram“, grįžk į „Instagram“ TARO langą ir ten įvesk šį kodą:</p><input id="login-code" aria-label="Vienkartinis prisijungimo kodas" readonly value="${stage.handoffCode}"><button id="copy-code" type="button">NUKOPIJUOTI KODĄ</button><p>Kodas galioja 10 minučių ir veikia tik tavo pradėtame TARO lange. Nesidalink juo su kitais.</p><p id="copy-status" role="status"></p></main><script nonce="${nonce}">document.getElementById('copy-code').addEventListener('click',async()=>{const input=document.getElementById('login-code');try{await navigator.clipboard.writeText(input.value);document.getElementById('copy-status').textContent='Kodas nukopijuotas. Grįžk į TARO langą ir įklijuok.'}catch{input.focus();input.select();document.getElementById('copy-status').textContent='Pažymėk ir nukopijuok kodą arba įvesk jį ranka.'}});</script></html>`;
+  }
   return `<!doctype html><html lang="lt"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Patvirtink prisijungimą · mom_justina</title><style>body{background:#15121d;color:#eee;font:18px system-ui;margin:0;padding:48px 24px}main{max-width:480px;margin:auto}h1{color:#dac18c}button{background:#dac18c;border:0;border-radius:8px;padding:16px;width:100%;font:inherit;margin-top:24px}p{line-height:1.6;overflow-wrap:anywhere}a{color:#dac18c}</style><main><h1>El. paštas patvirtintas</h1><p>Prisijungsi kaip <strong>${escape(stage.email)}</strong>.</p><p>Jei tai tavo el. paštas, tęsk į TARO. Slaptažodžio nereikia.</p><form method="post" action="/api/tarot/auth/confirm"><input type="hidden" name="csrf" value="${stage.csrf}"><button type="submit">TĘSTI Į TARO</button></form><p><a href="/">Tai ne mano el. paštas</a></p></main></html>`;
 }
 export async function confirmLogin(req: Request, env: Env, secret: string, store: Store, csrf: string) {
   const stage = staged(req, secret);
+  if (stage.flow) throw new Error('Enter the code in the original window');
   if (csrf !== stage.csrf) throw new Error('Invalid confirmation');
   const account = verifiedAccount(await authRequest(env, 'user', undefined, stage.session.access), secret);
   if (account.email !== canonicalEmail(stage.email)) throw new Error('Email mismatch');
@@ -148,5 +180,32 @@ export async function confirmLogin(req: Request, env: Env, secret: string, store
   });
   if (!accepted) throw new Error('Confirmation already used');
   return [cookie(req, SESSION, seal(stage.session, secret), 2592000), cookie(req, STAGED, '', 0)];
+}
+export async function completeLogin(req: Request, env: Env, secret: string, store: Store, code: string) {
+  const p = pendingLogin(req, secret);
+  if (!p || !/^\d{8}$/.test(code)) throw new Error('Invalid code');
+  const key = `authflow/${digest(secret, p.flow)}`;
+  const snapshot = await store.read<Flow>(key);
+  const b = snapshot?.value.bridge;
+  if (!b || !same(b.initiator, digest(secret, p.initiator)) || b.claimed || b.attempts >= 5 || !b.expires || b.expires < Date.now() || !b.sealed || !b.codeHash) throw new Error('Login unavailable');
+  const hash = digest(secret, `handoff:${p.flow}:${code}`);
+  if (!same(b.codeHash, hash)) {
+    await change<Flow, void>(store, key, () => snapshot!.value, f => {
+      if (f.bridge && !f.bridge.claimed) f.bridge.attempts = Math.min(5, f.bridge.attempts + 1);
+    });
+    throw new Error('Invalid code');
+  }
+  const stage = unseal<Staged>(b.sealed, secret);
+  if (!stage || stage.expires < Date.now()) throw new Error('Login expired');
+  const account = verifiedAccount(await authRequest(env, 'user', undefined, stage.session.access), secret);
+  if (account.email !== canonicalEmail(stage.email)) throw new Error('Email mismatch');
+  if (stage.visitor && /^[a-f0-9]{64}$/.test(stage.visitor)) await carryLegacyQuota(store, account.owner, stage.visitor);
+  const accepted = await change<Flow, boolean>(store, key, () => snapshot!.value, f => {
+    const current = f.bridge;
+    if (!current || current.claimed || current.attempts >= 5 || !current.expires || current.expires < Date.now() || !same(current.initiator, digest(secret, p.initiator)) || !current.codeHash || !same(current.codeHash, hash)) return false;
+    current.claimed = true; current.sealed = ''; current.codeHash = ''; return true;
+  });
+  if (!accepted) throw new Error('Code already used');
+  return [cookie(req, SESSION, seal(stage.session, secret), 2592000), cookie(req, PENDING, '', 0), cookie(req, STAGED, '', 0)];
 }
 export const clearLogin = (req: Request) => [cookie(req, SESSION, '', 0), cookie(req, PENDING, '', 0), cookie(req, STAGED, '', 0)];
