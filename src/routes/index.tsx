@@ -34,7 +34,7 @@ type OrderView = {
   state: string; free: boolean; paid: boolean; retryable: boolean;
   paymentUrl: string | null; result?: InterpretResult;
 };
-type Access = { remaining: number; ready: boolean; preview: boolean; authRequired?: boolean; signedIn?: boolean; email?: string; loginPending?: boolean; testAuth?: boolean; rememberedEmail?: string | null };
+type Access = { remaining: number; ready: boolean; preview: boolean; authRequired?: boolean; signedIn?: boolean; email?: string; loginPending?: boolean; loginRequestedAt?: number | null; testAuth?: boolean; rememberedEmail?: string | null };
 type AiState =
   | { status: "idle" }
   | { status: "loading" }
@@ -61,6 +61,7 @@ function Index() {
   const [access, setAccess] = useState<Access | null>(null);
   const [email, setEmail] = useState('');
   const [loginStatus, setLoginStatus] = useState('');
+  const [loginLinkFailed,setLoginLinkFailed] = useState(false);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginCode, setLoginCode] = useState('');
   const [emailSent, setEmailSent] = useState(false);
@@ -93,10 +94,15 @@ function Index() {
         if (!active) return;
         setAccess(a);
         setEmailSent(Boolean(a.loginPending));
-        const login = new URLSearchParams(window.location.search).get('login');
-        if (login) {
+        const query=new URLSearchParams(window.location.search);
+        const fragment=new URLSearchParams(window.location.hash.slice(1));
+        const login=query.get('login');
+        // Inspect only failure markers; never display provider descriptions or URL credentials.
+        const failed=login==='failed' || [query,fragment].some(p=>p.has('error') || p.has('error_code'));
+        if (login || failed) {
+          setLoginLinkFailed(failed);
           window.history.replaceState(null, '', '/');
-          setLoginStatus(login === 'failed' ? 'Patvirtinimo nuoroda nebegalioja arba jau panaudota. Paprašyk naujos nuorodos čia.' : 'El. paštas patvirtintas.');
+          setLoginStatus(failed ? 'Patvirtinimo nuoroda nebegalioja arba jau panaudota. Paprašyk naujos nuorodos čia.' : 'El. paštas patvirtintas.');
           try {
             const draft = JSON.parse(sessionStorage.getItem('tarot-login-draft') ?? 'null');
             sessionStorage.removeItem('tarot-login-draft');
@@ -142,7 +148,7 @@ function Index() {
     try {
       try { sessionStorage.setItem('tarot-login-draft', JSON.stringify({ question, cards: cards?.map(c => c.id) })); } catch { /* continue with the first-party cookie */ }
       await api('auth/start', { email: email.trim() });
-      setEmailSent(true); setLoginCode('');
+      setEmailSent(true); setLoginCode('');setLoginLinkFailed(false);await refreshAccess().catch(()=>{});
       setLoginStatus('Laiškas išsiųstas. Paspausk naujausio laiško nuorodą, nukopijuok atsivėrusiame puslapyje rodomą kodą ir grįžk į šį TARO langą. Jei Gmail slepia laišką, jo apačioje spausk „Rodyti citatą“ arba „…“ — paaiškinimą rasi virš prisijungimo laukelio.');
     } catch (e) { setLoginStatus(e instanceof Error ? e.message : 'Laiško išsiųsti nepavyko.'); }
     finally { setLoginBusy(false); }
@@ -214,6 +220,11 @@ function Index() {
           <div className="ornament mx-auto mt-4 w-40" aria-hidden />
         </header>
 
+        {loginLinkFailed && <aside role="alert" className="mt-5 rounded-xl border border-gold bg-card p-4 text-sm">
+          <p className="font-display text-xl text-gold">Ši prisijungimo nuoroda nebegalioja</p>
+          <p className="mt-2">Paprašius naujo laiško, ankstesnė nuoroda nustoja galioti. Atidaryk tik patį naujausią „Taro Mom Justina“ laišką. Jei paštas juos sugrupavo, išskleisk naujausią laišką pagal jo laiką.</p>
+          <p className="mt-2">Grįžk į tą TARO langą, kuriame įvedei el. paštą. Ten užbaik prisijungimą — vien atsidaręs TARO puslapis dar nereiškia, kad prisijungei.</p>
+        </aside>}
         <p className="mt-5 text-center text-sm text-gold">Pirmi 3 klausimai nemokami. Kiekvienas kitas – 4,99 €.</p>
         {access && (!access.authRequired || access.signedIn) && <p className="mt-2 text-center text-sm text-muted-foreground">Liko nemokamų klausimų: {access.remaining} iš 3.</p>}
         {access?.preview && <p className="mt-3 text-center text-sm text-gold">BANDOMOJI VERSIJA. {access.testAuth ? 'Laiškai imituojami. ' : ''}AI užklausos ir tikri mokėjimai nevykdomi.</p>}
@@ -236,6 +247,7 @@ function Index() {
                 <p className="font-medium text-gold">Gmail laiškas atrodo tuščias?</p>
                 <p className="mt-1 text-foreground">Laiško apačioje spausk <strong>„Rodyti citatą“</strong> arba <strong>„…“</strong>. Tada spausk laiške esantį <strong>„Log In“</strong> arba <strong>„Prisijungti“</strong>. Atsidariusiame puslapyje nukopijuok kodą ir įvesk jį šiame TARO lange.</p>
               </aside>
+              {emailSent && access.loginRequestedAt && <p className="mt-3 text-gold" role="status">Naujausio laiško paprašei {new Date(access.loginRequestedAt).toLocaleTimeString('lt-LT',{hour:'2-digit',minute:'2-digit',second:'2-digit'})}. Atidaryk būtent šį laišką — ankstesnės nuorodos nebegalioja.</p>}
               {!emailSent ? <form className="mt-3 space-y-3" onSubmit={e => { e.preventDefault(); void sendLogin(); }}>
                 <label htmlFor="login-email" className="block">Tavo el. paštas</label>
                 <input id="login-email" type="email" autoComplete="email" required maxLength={254} value={email} onChange={e => setEmail(e.target.value)} className="min-h-11 w-full rounded-md border border-border bg-card px-3 text-base" />

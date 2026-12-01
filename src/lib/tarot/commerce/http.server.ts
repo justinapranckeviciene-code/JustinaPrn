@@ -6,7 +6,7 @@ import { generateGuardedReading, aiReady } from '../guarded.server';
 import { commerceStore } from './store.server';
 import { acceptPayment, allowance, carryLegacyQuota, createOrder, digest, fulfill, publicOrder, same, verifySignature, type Order } from './core.server';
 
-import { loginDeliveryFailure, authEnabled, accountSession, startLogin, finishLogin, loginConfirmation, confirmLogin, completeLogin, loginPending, qaEmailLink, rememberedAccount, resumeLogin, forgetRemembered, clearLogin } from './auth.server';
+import { loginDeliveryFailure, authEnabled, accountSession, startLogin, finishLogin, loginConfirmation, confirmLogin, completeLogin, loginPending, loginRequestedAt, qaEmailLink, rememberedAccount, resumeLogin, forgetRemembered, clearLogin } from './auth.server';
 
 import { qaAuthEnabled, QA_EMAIL } from './qa-auth.server';
 
@@ -124,7 +124,7 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
     const owner = required ? account?.owner : browser.owner;
     if (url.pathname === `${BASE}/access` && request.method === 'GET') {
       if (account) await carryLegacyQuota(store, account.owner, browser.owner);
-      return json({ deviceToken, authRequired: required, signedIn: Boolean(account), email: account?.masked, rememberedEmail: required && !account ? await rememberedAccount(request,secret,store) : null, loginPending: required && !account && loginPending(request, secret),
+      return json({ deviceToken, authRequired: required, signedIn: Boolean(account), email: account?.masked, rememberedEmail: required && !account ? await rememberedAccount(request,secret,store) : null, loginPending: required && !account && loginPending(request, secret), loginRequestedAt: required && !account ? loginRequestedAt(request,secret) : null,
         remaining: owner ? await allowance(store, owner, required ? owner : network) : 0,
         ready: qa || aiReady(env), preview: !live, testAuth: qaAuthEnabled(env) }, 200, headers);
     }

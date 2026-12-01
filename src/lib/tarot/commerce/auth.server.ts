@@ -150,6 +150,7 @@ export function qaEmailLink(req: Request, env: Env, secret: string) {
   return `/api/tarot/auth/callback?flow=${pending.flow}&code=qa-code`;
 }
 export const loginPending = (req: Request, secret: string) => Boolean(pendingLogin(req, secret));
+export const loginRequestedAt = (req: Request, secret: string) => {const p=pendingLogin(req,secret);return p ? p.expires-3600000 : null;};
 export async function finishLogin(req: Request, env: Env, secret: string, store: Store) {
   const url = new URL(req.url);
   const flow = url.searchParams.get('flow');
