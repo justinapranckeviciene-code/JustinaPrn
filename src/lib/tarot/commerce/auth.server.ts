@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { digest, same, carryLegacyQuota } from './core.server';
 import { change, type Store } from './store.server';
 
+import { gmailEnabled, sendGmailCode } from './gmail.server';
 import { qaAuthEnabled, qaAuthRequest } from './qa-auth.server';
 
 type Env = Record<string, string | undefined>;
@@ -61,10 +62,21 @@ export function verifiedAccount(raw: unknown, secret: string) {
   const email = canonicalEmail(u.email);
   return { owner: digest(secret, `verified-email:${email}`), email, masked: `${u.email.slice(0, 2)}…@${u.email.split('@')[1]}` };
 }
-export async function accountSession(req: Request, env: Env, secret: string) {
+export async function accountSession(req: Request, env: Env, secret: string, store?: Store) {
   const empty = { account: null, cookies: [] as string[] };
   const raw = cookieValue(req, SESSION);
   if (!raw) return empty;
+  const local = unseal<{kind?:string;id?:string}>(raw,secret);
+  if (local?.kind === 'gmail') {
+    if (!store || !local.id || !/^[a-f0-9]{64}$/.test(local.id)) return empty;
+    try {
+      const saved = await store.read<MailSession>(`authsession/${digest(secret,local.id)}`);
+      if (!saved || saved.value.revoked || saved.value.expires < Date.now()) return {account:null,cookies:[cookie(req,SESSION,'',0)]};
+      const identity = unseal<{email:string}>(saved.value.sealed,secret);
+      if (!identity) return empty;
+      return {account:emailAccount(identity.email,secret),cookies:[]};
+    } catch { return empty; }
+  }
   const session = unseal<Session>(raw, secret);
   if (!session || typeof session.access !== 'string' || typeof session.refresh !== 'string' || !Number.isFinite(session.expires)) return empty;
   const cookies: string[] = [];
@@ -89,21 +101,41 @@ export async function startLogin(req: Request, env: Env, secret: string, store: 
     });
     if (!allowed) throw new Error('Login rate limit');
   }
+  const direct = gmailEnabled(env);
   const verifier = randomBytes(32).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
   const flow = randomBytes(32).toString('hex');
   const initiator = randomBytes(32).toString('hex');
-  await store.write(`authflow/${digest(secret, flow)}`, { used: false, expires: now + 3600000,
-    bridge: { initiator: digest(secret, initiator), attempts: 0, claimed: false },
-    sealed: seal({ verifier, email: canonicalEmail(address), visitor, expires: now + 3600000 }, secret) });
-  const redirect = `${new URL(req.url).origin}/api/tarot/auth/callback?flow=${flow}`;
-  await authRequest(env, `otp?redirect_to=${encodeURIComponent(redirect)}`, {
-    email: address, create_user: true, code_challenge: challenge, code_challenge_method: 's256',
-  });
-  return cookie(req, PENDING, seal({ flow, initiator, expires: now + 3600000 }, secret), 3600);
+  const expires = now + (direct ? 600000 : 3600000);
+  const directCode = direct ? String(randomInt(10000000,100000000)) : null;
+  const record: Flow = { used:false,expires,sealed: direct ? '' : seal({verifier,email:canonicalEmail(address),visitor,expires},secret),
+    bridge:{initiator:digest(secret,initiator),attempts:0,claimed:false}, ...(direct?{direct:true}:{}) };
+  if (directCode) {
+    record.bridge!.expires=expires;
+    record.bridge!.codeHash=digest(secret,`handoff:${flow}:${directCode}`);
+    record.bridge!.sealed=seal({email:address,visitor,expires},secret);
+  }
+  const key=`authflow/${digest(secret,flow)}`;
+  await store.write(key,record);
+  try {
+    if (directCode) await sendGmailCode(env,address,directCode,flow);
+    else {
+      const redirect = `${new URL(req.url).origin}/api/tarot/auth/callback?flow=${flow}`;
+      await authRequest(env,`otp?redirect_to=${encodeURIComponent(redirect)}`,{email:address,create_user:true,code_challenge:challenge,code_challenge_method:'s256'});
+    }
+  } catch (e) {
+    await change<Flow,void>(store,key,()=>record,f=>{f.used=true;f.sealed='';if(f.bridge){f.bridge.claimed=true;f.bridge.sealed='';f.bridge.codeHash='';}});
+    throw e;
+  }
+  return cookie(req,PENDING,seal({flow,initiator,expires},secret),direct?600:3600);
 }
 type Bridge = { initiator: string; attempts: number; claimed: boolean; codeHash?: string; sealed?: string; expires?: number };
-type Flow = { used: boolean; expires: number; sealed: string; bridge?: Bridge };
+type MailSession = {sealed:string;expires:number;revoked:boolean};
+function emailAccount(value: string, secret: string) {
+  const raw=Email.parse(value),email=canonicalEmail(raw);
+  return {owner:digest(secret,`verified-email:${email}`),email,masked:`${raw.slice(0,2)}…@${raw.split('@')[1]}`};
+}
+type Flow = { direct?:boolean; used: boolean; expires: number; sealed: string; bridge?: Bridge };
 type Staged = { session: Session; email: string; csrf: string; expires: number; visitor?: string; flow?: string; handoffCode?: string };
 type Pending = { flow: string; initiator: string; expires: number };
 function pendingLogin(req: Request, secret: string) {
@@ -124,7 +156,7 @@ export async function finishLogin(req: Request, env: Env, secret: string, store:
   if (!flow || !/^[a-f0-9]{64}$/.test(flow) || !code || code.length > 2048) throw new Error('Login expired');
   const key = `authflow/${digest(secret, flow)}`;
   const snapshot = await store.read<Flow>(key);
-  if (!snapshot || snapshot.value.used || snapshot.value.expires < Date.now()) throw new Error('Login expired');
+  if (!snapshot || snapshot.value.direct || snapshot.value.used || snapshot.value.expires < Date.now()) throw new Error('Login expired');
   const pending = unseal<{ verifier: string; email: string; expires: number; visitor?: string }>(snapshot.value.sealed, secret);
   if (!pending || pending.expires < Date.now()) throw new Error('Login expired');
   const claimed = await change<Flow, boolean>(store, key, () => snapshot.value, f => {
@@ -197,15 +229,27 @@ export async function completeLogin(req: Request, env: Env, secret: string, stor
   }
   const stage = unseal<Staged>(b.sealed, secret);
   if (!stage || stage.expires < Date.now()) throw new Error('Login expired');
-  const account = verifiedAccount(await authRequest(env, 'user', undefined, stage.session.access), secret);
+  const account = snapshot!.value.direct ? emailAccount(stage.email,secret) : verifiedAccount(await authRequest(env, 'user', undefined, stage.session.access), secret);
   if (account.email !== canonicalEmail(stage.email)) throw new Error('Email mismatch');
   if (stage.visitor && /^[a-f0-9]{64}$/.test(stage.visitor)) await carryLegacyQuota(store, account.owner, stage.visitor);
   const accepted = await change<Flow, boolean>(store, key, () => snapshot!.value, f => {
     const current = f.bridge;
     if (!current || current.claimed || current.attempts >= 5 || !current.expires || current.expires < Date.now() || !same(current.initiator, digest(secret, p.initiator)) || !current.codeHash || !same(current.codeHash, hash)) return false;
-    current.claimed = true; current.sealed = ''; current.codeHash = ''; return true;
+    f.used=true; current.claimed = true; current.sealed = ''; current.codeHash = ''; return true;
   });
   if (!accepted) throw new Error('Code already used');
+  if (snapshot!.value.direct) {
+    const id=randomBytes(32).toString('hex');
+    await store.write(`authsession/${digest(secret,id)}`,{sealed:seal({email:stage.email},secret),expires:Date.now()+2592000000,revoked:false});
+    return [cookie(req,SESSION,seal({kind:'gmail',id},secret),2592000),cookie(req,PENDING,'',0),cookie(req,STAGED,'',0)];
+  }
   return [cookie(req, SESSION, seal(stage.session, secret), 2592000), cookie(req, PENDING, '', 0), cookie(req, STAGED, '', 0)];
 }
 export const clearLogin = (req: Request) => [cookie(req, SESSION, '', 0), cookie(req, PENDING, '', 0), cookie(req, STAGED, '', 0)];
+
+export async function revokeLogin(req: Request, secret: string, store: Store) {
+  const local=unseal<{kind?:string;id?:string}>(cookieValue(req,SESSION),secret);
+  if(local?.kind!=='gmail'||!local.id||!/^[a-f0-9]{64}$/.test(local.id))return;
+  const key=`authsession/${digest(secret,local.id)}`,saved=await store.read<MailSession>(key);
+  if(saved)await change<MailSession,void>(store,key,()=>saved.value,s=>{s.revoked=true;s.sealed='';});
+}
