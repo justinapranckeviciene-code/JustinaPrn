@@ -37,10 +37,13 @@ export async function allowance(store: Store, owner: string, network: string) {
 }
 export async function carryLegacyQuota(store: Store, account: string, visitor: string) {
   const old = await store.read<Quota>(`quota/${visitor}`);
-  const used = Math.min(3, old?.value.free.length ?? 0);
   await change<Quota, void>(store, `quota/${account}`, () => ({ free: [], recent: [] }), q => {
     // Carry only this visitor's previous usage, never the shared network's quota.
-    while (q.free.length < used) q.free.push(`legacy-${q.free.length}`);
+    // Keep order IDs so relinking is idempotent and different old browsers add up.
+    for (const id of old?.value.free ?? []) {
+      if (q.free.length >= 3) break;
+      if (!q.free.includes(id)) q.free.push(id);
+    }
   });
 }
 export async function createOrder(store: Store, owner: string, network: string, id: string, input: Input, now = Date.now(), account = false) {

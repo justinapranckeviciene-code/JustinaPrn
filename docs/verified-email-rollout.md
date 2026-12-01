@@ -1,6 +1,6 @@
 # Verified email allowance rollout
 
-Status: cross-browser email-link correction prepared and tested. Real delivery was observed by the owner; the corrected complete user round-trip still requires owner verification.
+Status: cross-browser email-link correction deployed. Real delivery was observed by the owner; the corrected complete user round-trip still requires owner verification.
 
 The current Vercel site remains the frontend and Blob remains the commerce and AI
 budget store. The existing TARO Lovable project supplies only managed email auth.
@@ -54,7 +54,7 @@ email with certainty.
 
 ## Validation
 
-99 automated tests cover quota races, day/network/browser changes, shared-IP
+100 automated tests cover quota races, day/network/browser changes, shared-IP
 accounts, migration, issuer verification, encrypted cookies, refresh, PKCE email
 binding, cross-browser callbacks, confirmation CSRF and replay, HTTP anonymous rejection, foreign-order denial and legacy paid access,
 plus the existing payment replay and AI-budget tests. Typecheck and Vercel build

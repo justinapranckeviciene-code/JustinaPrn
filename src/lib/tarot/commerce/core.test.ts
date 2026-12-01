@@ -134,6 +134,16 @@ describe('verified email lifetime allowance', () => {
     const orders = await Promise.all(Array.from({ length: 8 }, (_, n) => createOrder(store, owner, id(500 + n), id(600 + n), input, Date.now(), true)));
     expect(orders.filter(o => o.free)).toHaveLength(3);
   });
+  it('combines different legacy browsers without counting the same orders twice', async () => {
+    const store = memory(); const account = id(800), visitorA = id(801), visitorB = id(802);
+    await store.write(`quota/${visitorA}`, {free:[id(803),id(804)],recent:[]});
+    await store.write(`quota/${visitorB}`, {free:[id(805),id(806)],recent:[]});
+    await carryLegacyQuota(store, account, visitorA);
+    await carryLegacyQuota(store, account, visitorA);
+    expect(await allowance(store,account,account)).toBe(1);
+    await carryLegacyQuota(store, account, visitorB);
+    expect(await allowance(store,account,account)).toBe(0);
+  });
   it('carries visitor usage once and never lowers account usage', async () => {
     const store = memory(); await paymentOrder(store);
     const account = id(700);
