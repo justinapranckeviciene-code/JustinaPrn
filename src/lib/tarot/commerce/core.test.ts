@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createOrder, allowance, acceptPayment, fulfill, digest, verifySignature, PAYMENT_LINK_ID, type Order } from './core.server';
+import { createOrder, allowance, carryLegacyQuota, acceptPayment, fulfill, digest, verifySignature, PAYMENT_LINK_ID, type Order } from './core.server';
 import type { Store } from './store.server';
 import { usageChargeMicroEur, chargeMicroEur } from '../wallet-core';
 
@@ -112,5 +112,35 @@ describe('TARO one-question commerce', () => {
   it('accounts standard token prices below the conservative pre-request reserve', () => {
     expect(usageChargeMicroEur(1000, 1000)).toBe(90000);
     expect(usageChargeMicroEur(1000, 1000)).toBeLessThan(chargeMicroEur(1000, 1000));
+  });
+});
+
+
+describe('verified email lifetime allowance', () => {
+  it('does not renew after a new day, browser or network', async () => {
+    const store = memory();
+    const account = digest('test', 'verified-email:user@example.com');
+    for (let n = 0; n < 3; n++) expect((await createOrder(store, account, id(100 + n), id(200 + n), input, 100000 + n, true)).free).toBe(true);
+    expect((await createOrder(store, account, id(500), id(203), input, 86400000 * 10, true)).state).toBe('payment');
+    expect(await allowance(store, account, account)).toBe(0);
+  });
+  it('gives independent accounts their allowance on a shared network', async () => {
+    const store = memory();
+    for (let n = 0; n < 3; n++) await createOrder(store, owner, network, id(300 + n), input, Date.now(), true);
+    expect((await createOrder(store, id(400), network, id(303), input, Date.now(), true)).free).toBe(true);
+  });
+  it('caps concurrent requests from several devices at three', async () => {
+    const store = memory();
+    const orders = await Promise.all(Array.from({ length: 8 }, (_, n) => createOrder(store, owner, id(500 + n), id(600 + n), input, Date.now(), true)));
+    expect(orders.filter(o => o.free)).toHaveLength(3);
+  });
+  it('carries visitor usage once and never lowers account usage', async () => {
+    const store = memory(); await paymentOrder(store);
+    const account = id(700);
+    await carryLegacyQuota(store, account, owner);
+    await carryLegacyQuota(store, account, owner);
+    await carryLegacyQuota(store, account, id(701));
+    expect(await allowance(store, account, account)).toBe(0);
+    expect((await createOrder(store, account, network, id(702), input, Date.now(), true)).state).toBe('payment');
   });
 });

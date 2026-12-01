@@ -4,12 +4,18 @@ import { z } from 'zod';
 import { InputSchema } from '../contracts';
 import { generateGuardedReading, aiReady } from '../guarded.server';
 import { commerceStore } from './store.server';
-import { acceptPayment, allowance, createOrder, digest, fulfill, publicOrder, same, verifySignature, type Order } from './core.server';
+import { acceptPayment, allowance, carryLegacyQuota, createOrder, digest, fulfill, publicOrder, same, verifySignature, type Order } from './core.server';
+
+import { authEnabled, accountSession, startLogin, finishLogin, clearLogin } from './auth.server';
 
 const BASE = '/api/tarot';
 const COOKIE = 'tarot_visitor_v1';
 const noStore = { 'cache-control': 'private, no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' };
-const json = (data: unknown, status = 200, headers: Record<string, string> = {}) => Response.json(data, { status, headers: { ...noStore, ...headers } });
+const json = (data: unknown, status = 200, extra: HeadersInit = {}) => {
+  const headers = new Headers(extra);
+  for (const [k, v] of Object.entries(noStore)) headers.set(k, v);
+  return Response.json(data, { status, headers });
+};
 
 function identity(request: Request, secret: string) {
   const cookieValue = request.headers.get('cookie')?.split(';').map(x => x.trim()).find(x => x.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1) ?? '';
@@ -56,20 +62,51 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
       }
       return json({ received: true });
     }
-    const { owner, network, cookie, deviceToken } = identity(request, secret);
-    const headers = { 'set-cookie': cookie };
+    const browser = identity(request, secret);
+    const { network, cookie, deviceToken } = browser;
+    const headers = new Headers({ 'set-cookie': cookie });
+    const required = authEnabled(env);
+    if (required && url.pathname === `${BASE}/auth/callback` && request.method === 'GET') {
+      try {
+        for (const c of await finishLogin(request, env, secret)) headers.append('set-cookie', c);
+        headers.set('location', '/?login=success');
+      } catch { headers.set('location', '/?login=failed'); }
+      for (const [k, v] of Object.entries(noStore)) headers.set(k, v);
+      return new Response(null, { status: 303, headers });
+    }
+    const session = required ? await accountSession(request, env, secret) : { account: null, cookies: [] };
+    for (const c of session.cookies) headers.append('set-cookie', c);
+    const account = session.account;
+    const owner = required ? account?.owner : browser.owner;
     if (url.pathname === `${BASE}/access` && request.method === 'GET') {
-      return json({ deviceToken, remaining: await allowance(store, owner, network), ready: qa || aiReady(env), preview: !live }, 200, headers);
+      if (account) await carryLegacyQuota(store, account.owner, browser.owner);
+      return json({ deviceToken, authRequired: required, signedIn: Boolean(account), email: account?.masked,
+        remaining: owner ? await allowance(store, owner, required ? owner : network) : 0,
+        ready: qa || aiReady(env), preview: !live }, 200, headers);
     }
     // Every browser mutation is same-origin, JSON-only, and cookie-bound.
     if (request.method === 'POST' && (request.headers.get('origin') !== url.origin || !request.headers.get('content-type')?.startsWith('application/json'))) return json({ error: 'Invalid origin' }, 403);
+    if (required && url.pathname === `${BASE}/auth/start` && request.method === 'POST') {
+      const raw = await request.text();
+      if (raw.length > 1000) return json({}, 413);
+      const { email } = z.object({ email: z.string().email().max(254) }).strict().parse(JSON.parse(raw));
+      try { headers.append('set-cookie', await startLogin(request, env, secret, store, network, email)); }
+      catch { return json({ error: 'Laiško išsiųsti nepavyko. Palauk minutę ir bandyk dar kartą.' }, 429, headers); }
+      return json({ sent: true }, 200, headers);
+    }
+    if (required && url.pathname === `${BASE}/auth/logout` && request.method === 'POST') {
+      for (const c of clearLogin(request)) headers.append('set-cookie', c);
+      return json({ signedOut: true }, 200, headers);
+    }
     if (url.pathname === `${BASE}/orders` && request.method === 'POST') {
+      if (!owner) return json({ error: 'Patvirtink savo el. paštą, kad gautum interpretaciją.' }, 401, headers);
+      if (account) await carryLegacyQuota(store, account.owner, browser.owner);
       if (!qa && !aiReady(env)) return json({ error: 'Vykdomi techniniai darbai. Pabandyk vėliau.' }, 503, headers);
       const raw = await request.text();
       if (raw.length > 5000) return json({}, 413);
       const { requestId, input } = z.object({ requestId: z.string().uuid(), input: InputSchema }).strict().parse(JSON.parse(raw));
       const id = digest(secret, `order:${owner}:${requestId}`);
-      const order = await createOrder(store, owner, network, id, input);
+      const order = await createOrder(store, owner, network, id, input, Date.now(), required);
       if (order.state === 'ready') await fulfill(store, id, generate);
       return json(view((await store.read<Order>(`order/${id}`))!.value), 200, headers);
     }
@@ -77,7 +114,7 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
     if (match) {
       const id = match[1]!;
       const order = await store.read<Order>(`order/${id}`);
-      if (!order || order.value.owner !== owner) return json({ error: 'Klausimas nerastas šioje naršyklėje.' }, 404, headers);
+      if (!order || (!owner || order.value.owner !== owner) && order.value.owner !== browser.owner) return json({ error: 'Klausimas nerastas šioje naršyklėje.' }, 404, headers);
       if (order.value.state === 'ready' || (order.value.state === 'running' && Date.now() - (order.value.started ?? order.value.created) > 240_000)) await fulfill(store, id, generate, true);
       if (match[2]) {
         if (request.method !== 'POST') return json({}, 405);
