@@ -102,7 +102,7 @@ function Index() {
         if (login || failed) {
           setLoginLinkFailed(failed);
           window.history.replaceState(null, '', '/');
-          setLoginStatus(failed ? 'Patvirtinimo nuoroda nebegalioja arba jau panaudota. Paprašyk naujos nuorodos čia.' : 'El. paštas patvirtintas.');
+          setLoginStatus(failed ? '' : 'El. paštas patvirtintas.');
           try {
             const draft = JSON.parse(sessionStorage.getItem('tarot-login-draft') ?? 'null');
             sessionStorage.removeItem('tarot-login-draft');
@@ -149,7 +149,7 @@ function Index() {
       try { sessionStorage.setItem('tarot-login-draft', JSON.stringify({ question, cards: cards?.map(c => c.id) })); } catch { /* continue with the first-party cookie */ }
       await api('auth/start', { email: email.trim() });
       setEmailSent(true); setLoginCode('');setLoginLinkFailed(false);await refreshAccess().catch(()=>{});
-      setLoginStatus('Laiškas išsiųstas. Paspausk naujausio laiško nuorodą, nukopijuok atsivėrusiame puslapyje rodomą kodą ir grįžk į šį TARO langą. Jei Gmail slepia laišką, jo apačioje spausk „Rodyti citatą“ arba „…“ — paaiškinimą rasi virš prisijungimo laukelio.');
+      setLoginStatus('Laiškas išsiųstas.');
     } catch (e) { setLoginStatus(e instanceof Error ? e.message : 'Laiško išsiųsti nepavyko.'); }
     finally { setLoginBusy(false); }
   }
@@ -220,10 +220,9 @@ function Index() {
           <div className="ornament mx-auto mt-4 w-40" aria-hidden />
         </header>
 
-        {loginLinkFailed && <aside role="alert" className="mt-5 rounded-xl border border-gold bg-card p-4 text-sm">
-          <p className="font-display text-xl text-gold">Ši prisijungimo nuoroda nebegalioja</p>
-          <p className="mt-2">Paprašius naujo laiško, ankstesnė nuoroda nustoja galioti. Atidaryk tik patį naujausią „Taro Mom Justina“ laišką. Jei paštas juos sugrupavo, išskleisk naujausią laišką pagal jo laiką.</p>
-          <p className="mt-2">Grįžk į tą TARO langą, kuriame įvedei el. paštą. Ten užbaik prisijungimą — vien atsidaręs TARO puslapis dar nereiškia, kad prisijungei.</p>
+        {loginLinkFailed && <aside role="alert" className="mt-5 rounded-xl border border-gold/40 bg-card p-4 text-sm">
+          <p className="font-medium text-gold">Nuoroda nebegalioja</p>
+          <p className="mt-1 text-muted-foreground">Atidaryk naujausią laišką ir grįžk į pradinį TARO langą.</p>
         </aside>}
         <p className="mt-5 text-center text-sm text-gold">Pirmi 3 klausimai nemokami. Kiekvienas kitas – 4,99 €.</p>
         {access && (!access.authRequired || access.signedIn) && <p className="mt-2 text-center text-sm text-muted-foreground">Liko nemokamų klausimų: {access.remaining} iš 3.</p>}
@@ -241,23 +240,23 @@ function Index() {
               <button className="mt-3 w-full text-gold underline" onClick={() => {setDifferentAccount(true);setLoginStatus('');}} disabled={loginBusy}>Prisijungti kitu el. paštu</button>
               <button className="mt-3 w-full text-xs text-muted-foreground underline" onClick={() => void forgetAccount()} disabled={loginBusy}>Pamiršti paskyrą šiame įrenginyje</button>
             </> : <>
-              <p className="font-display text-xl text-gold">3 nemokami klausimai tavo paskyrai</p>
-              <p className="mt-2 text-muted-foreground">Laiške paspausk patvirtinimo nuorodą. Atsivėrusiame puslapyje bus kodas — įvesk jį čia. Prisijungsi šiame lange, taip pat ir „Instagram“. Nemokami klausimai nesikartoja kasdien.</p>
-              <aside className="mt-3 rounded-lg border border-gold/40 bg-card p-3" aria-label="Kaip atidaryti Gmail laišką">
-                <p className="font-medium text-gold">Gmail laiškas atrodo tuščias?</p>
-                <p className="mt-1 text-foreground">Laiško apačioje spausk <strong>„Rodyti citatą“</strong> arba <strong>„…“</strong>. Tada spausk laiške esantį <strong>„Log In“</strong> arba <strong>„Prisijungti“</strong>. Atsidariusiame puslapyje nukopijuok kodą ir įvesk jį šiame TARO lange.</p>
-              </aside>
-              {emailSent && access.loginRequestedAt && <p className="mt-3 text-gold" role="status">Naujausio laiško paprašei {new Date(access.loginRequestedAt).toLocaleTimeString('lt-LT',{hour:'2-digit',minute:'2-digit',second:'2-digit'})}. Atidaryk būtent šį laišką — ankstesnės nuorodos nebegalioja.</p>}
+              <p className="font-display text-xl text-gold">{emailSent ? 'Patvirtink el. paštą' : 'Prisijunk prie TARO'}</p>
+              <p className="mt-2 text-muted-foreground">{emailSent ? 'Naujausiame laiške spausk „Log In“. Atsidariusiame puslapyje rodomą kodą įvesk čia.' : 'Įvesk el. paštą — atsiųsime prisijungimo nuorodą.'}</p>
+              {emailSent && access.loginRequestedAt && <p className="mt-2 text-xs text-muted-foreground">Laiško užsakymo laikas: {new Date(access.loginRequestedAt).toLocaleTimeString('lt-LT',{hour:'2-digit',minute:'2-digit'})}</p>}
               {!emailSent ? <form className="mt-3 space-y-3" onSubmit={e => { e.preventDefault(); void sendLogin(); }}>
                 <label htmlFor="login-email" className="block">Tavo el. paštas</label>
                 <input id="login-email" type="email" autoComplete="email" required maxLength={254} value={email} onChange={e => setEmail(e.target.value)} className="min-h-11 w-full rounded-md border border-border bg-card px-3 text-base" />
-                <Button type="submit" className="w-full" disabled={loginBusy}>{loginBusy ? 'SIUNČIAMA…' : 'GAUTI PATVIRTINIMO LAIŠKĄ'}</Button>
+                <Button type="submit" className="w-full" disabled={loginBusy}>{loginBusy ? 'SIUNČIAMA…' : 'GAUTI LAIŠKĄ'}</Button>
               </form> : <form className="mt-3 space-y-3" onSubmit={e => { e.preventDefault(); void submitLoginCode(); }}>
                 <label htmlFor="login-code" className="block">Įvesk 8 skaitmenų kodą</label>
                 <input id="login-code" type="text" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{8}" required maxLength={8} value={loginCode} onChange={e => setLoginCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 8))} className="min-h-12 w-full rounded-md border border-border bg-card px-3 text-center font-mono text-2xl tracking-widest" />
-                <Button type="submit" className="w-full" disabled={loginBusy || loginCode.length !== 8}>{loginBusy ? 'TIKRINAMA…' : 'PATVIRTINTI KODĄ IR TĘSTI'}</Button>
+                <Button type="submit" className="w-full" disabled={loginBusy || loginCode.length !== 8}>{loginBusy ? 'TIKRINAMA…' : 'PATVIRTINTI IR TĘSTI'}</Button>
                 <button type="button" className="w-full text-gold underline" disabled={loginBusy} onClick={() => { setEmailSent(false); setLoginStatus(''); setLoginCode(''); }}>Siųsti naują laišką arba pakeisti el. paštą</button>
               </form>}
+              <details className="mt-2 text-xs text-muted-foreground">
+                <summary className="flex min-h-11 cursor-pointer list-none items-center text-gold underline underline-offset-4">Nerandi laiško?</summary>
+                <p className="leading-relaxed">Patikrink šlamšto aplanką. Jei Gmail slepia turinį, laiško apačioje spausk <strong>„Rodyti citatą“</strong> arba <strong>„…“</strong>, tada <strong>„Log In“</strong>. Naudok tik naujausią „Taro Mom Justina“ laišką — naujas užsakymas pakeičia seną nuorodą.</p>
+              </details>
             </>}
             {loginStatus && <p className="mt-3 text-muted-foreground" role="status">{loginStatus}</p>}
           </section>
@@ -395,7 +394,7 @@ function Index() {
               href={coffeeUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-4 z-50 inline-flex min-h-11 max-w-[calc(100vw-2rem)] items-center justify-center rounded-full border border-gold/60 bg-card px-5 py-2 text-sm text-gold shadow-[0_4px_24px_rgba(0,0,0,0.35)] transition-colors hover:bg-secondary focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-gold sm:right-6"
+              className={`${access?.authRequired && !access.signedIn ? '' : 'fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-4 z-50 sm:right-6'} inline-flex min-h-11 max-w-[calc(100vw-2rem)] items-center justify-center rounded-full border border-gold/60 bg-card px-5 py-2 text-sm text-gold shadow-[0_4px_24px_rgba(0,0,0,0.35)] transition-colors hover:bg-secondary focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-gold`}
             >
               ☕ Pavaišink mane kava
             </a>
