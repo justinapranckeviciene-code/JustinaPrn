@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { authRequest, accountSession, canonicalEmail, startLogin, finishLogin, confirmLogin, completeLogin, loginPending, loginConfirmation, seal, unseal, verifiedAccount } from './auth.server';
+import { loginDeliveryFailure, LoginDeliveryError, authRequest, accountSession, canonicalEmail, startLogin, finishLogin, confirmLogin, completeLogin, loginPending, loginConfirmation, seal, unseal, verifiedAccount } from './auth.server';
 import { qaAuthEnabled } from './qa-auth.server';
 import { digest } from './core.server';
 import type { Store } from './store.server';
@@ -15,7 +15,7 @@ const secret = 'test-secret-never-production';
 const env = { TAROT_AUTH_URL: 'https://auth.example.com', TAROT_AUTH_PUBLIC_KEY: 'public-key' };
 const user = { id: '550e8400-e29b-41d4-a716-446655440000', email: 'user@example.com', email_confirmed_at: '2026-12-01T00:00:00Z' };
 const req = (name: string, value: string, suffix = '') => new Request(`https://taro.example.com/api/tarot/auth/callback${suffix}`, { headers: { cookie: `${name}=${value}` } });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {vi.unstubAllGlobals();vi.restoreAllMocks();});
 describe('verified email authentication', () => {
   it('normalizes Gmail aliases to one allowance', () => {
     expect(canonicalEmail(' User.Name+tag@googlemail.com ')).toBe('username@gmail.com');
@@ -155,5 +155,35 @@ describe('Instagram code completion',()=>{
     expect(results.filter(x=>x.status==='fulfilled')).toHaveLength(1);
     const b=(await f.store.read<any>(f.key))!.value.bridge;
     expect(b.claimed).toBe(true);expect(b.sealed).toBe('');expect(b.codeHash).toBe('');
+  });
+});
+
+describe('mail delivery throttling and diagnostics',()=>{
+  it('does not spend the network hour allowance on repeated same-email clicks',async()=>{
+    const store=memory();vi.stubGlobal('fetch',vi.fn().mockImplementation(()=>Response.json({})));
+    const r=new Request('https://taro.example.com/api/tarot/auth/start');const network=digest(secret,'network');
+    await startLogin(r,env,secret,store,network,user.email);
+    for(let i=0;i<10;i++)await expect(startLogin(r,env,secret,store,network,user.email)).rejects.toMatchObject({code:'email_cooldown',status:429});
+    for(let i=0;i<4;i++)await startLogin(r,env,secret,store,network,`user${i}@example.com`);
+    await expect(startLogin(r,env,secret,store,network,'sixth@example.com')).rejects.toMatchObject({code:'network_cooldown',status:429});
+  });
+  it('keeps failure cooldown but releases network reservations after rejected deliveries',async()=>{
+    let now=Date.now();vi.spyOn(Date,'now').mockImplementation(()=>now);
+    const store=memory(),fetch=vi.fn().mockImplementation(()=>Response.json({code:'over_email_send_rate_limit'},{status:429}));vi.stubGlobal('fetch',fetch);
+    const r=new Request('https://taro.example.com/api/tarot/auth/start'),network=digest(secret,'network');
+    for(let i=0;i<6;i++){
+      await expect(startLogin(r,env,secret,store,network,user.email)).rejects.toMatchObject({code:'over_email_send_rate_limit'});
+      await expect(startLogin(r,env,secret,store,network,user.email)).rejects.toMatchObject({code:'email_cooldown'});
+      now+=61000;
+    }
+    fetch.mockResolvedValue(Response.json({}));await expect(startLogin(r,env,secret,store,network,user.email)).resolves.toContain('HttpOnly');
+  });
+  it('reports safe provider codes without returning private provider bodies',async()=>{
+    vi.stubGlobal('fetch',vi.fn().mockResolvedValue(Response.json({code:'unexpected_failure',msg:'private smtp data user@example.com'},{status:500})));
+    let error:unknown;try{await authRequest(env,'otp',{});}catch(e){error=e;}
+    expect(error).toBeInstanceOf(LoginDeliveryError);
+    expect(loginDeliveryFailure(error)).toMatchObject({code:'unexpected_failure',status:503});
+    expect(JSON.stringify(loginDeliveryFailure(error))).not.toContain('private');
+    expect(loginDeliveryFailure(new LoginDeliveryError('network_cooldown',429,3500)).message).toContain('59 min.');
   });
 });
