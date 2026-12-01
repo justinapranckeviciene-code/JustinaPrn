@@ -42,6 +42,18 @@ function cookieValue(req: Request, name: string) {
 function cookie(req: Request, name: string, value: string, maxAge: number) {
   return `${name}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${new URL(req.url).protocol === 'https:' ? '; Secure' : ''}`;
 }
+export class LoginDeliveryError extends Error {
+  constructor(public code: string, public status = 503, public retryAfter?: number) { super(code); }
+}
+export function loginDeliveryFailure(error: unknown) {
+  const e=error instanceof LoginDeliveryError ? error : new LoginDeliveryError('delivery_unavailable');
+  const minutes=e.retryAfter ? Math.max(1,Math.ceil(e.retryAfter/60)) : null;
+  const message=e.code==='email_cooldown' ? `Laiškas jau buvo užsakytas. Pakartoti galėsi po ${e.retryAfter} sek.`
+    : e.code==='network_cooldown' ? `Per daug prisijungimo užklausų šiame tinkle. Bandyk po ${minutes} min.`
+    : e.code==='over_email_send_rate_limit' ? 'Prisijungimo paslauga laikinai pasiekė laiškų siuntimo limitą. Bandyk vėliau.'
+    : 'Prisijungimo paslaugai nepavyko išsiųsti laiško. Bandyk vėliau.';
+  return {code:e.code,status:e.status,retryAfter:e.retryAfter,message};
+}
 export async function authRequest(env: Env, path: string, body?: unknown, token?: string) {
   if (qaAuthEnabled(env)) return qaAuthRequest(path, body, token);
   const root = env['TAROT_AUTH_URL'];
@@ -53,7 +65,13 @@ export async function authRequest(env: Env, path: string, body?: unknown, token?
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     signal: AbortSignal.timeout(10000), cache: 'no-store', redirect: 'error',
   });
-  if (!response.ok) throw new Error('Email authentication unavailable');
+  if (!response.ok) {
+    // Never log provider bodies: they may contain addresses or credentials.
+    let code='provider_error';
+    try {const body=await response.json();if(typeof body?.code==='string' && /^[a-z_]{3,64}$/.test(body.code))code=body.code;} catch { /* no safe error code */ }
+    const retry=Number(response.headers.get('retry-after'));
+    throw new LoginDeliveryError(code,response.status===429?429:503,Number.isFinite(retry)&&retry>0?Math.min(3600,Math.ceil(retry)):undefined);
+  }
   return response.json();
 }
 export function verifiedAccount(raw: unknown, secret: string) {
@@ -87,13 +105,16 @@ export async function accountSession(req: Request, env: Env, secret: string, sto
 export async function startLogin(req: Request, env: Env, secret: string, store: Store, network: string, email: string, visitor?: string) {
   const address = Email.parse(email).toLowerCase();
   const now = Date.now();
-  for (const [subject, max, window] of [[network, 5, 3600000], [digest(secret, `login-email:${canonicalEmail(address)}`), 1, 60000]] as const) {
-    const allowed = await change<{ times: number[] }, boolean>(store, `authrate/${subject}`, () => ({ times: [] }), r => {
-      r.times = r.times.filter(t => t > now - window);
-      if (r.times.length >= max) return false;
-      r.times.push(now); return true;
+  const emailKey=`authrate/${digest(secret, `login-email:${canonicalEmail(address)}`)}`;
+  const networkKey=`authrate/${digest(secret,`login-deliveries:v2:${network}`)}`;
+  // Check the email first: repeated clicks must not consume the network's hour allowance.
+  for (const [key,max,window,code] of [[emailKey,1,60000,'email_cooldown'],[networkKey,5,3600000,'network_cooldown']] as const) {
+    const retryAfter=await change<{times:number[]},number>(store,key,()=>({times:[]}),r=>{
+      r.times=r.times.filter(t=>t>now-window);
+      if(r.times.length>=max)return Math.max(1,Math.ceil((Math.min(...r.times)+window-now)/1000));
+      r.times.push(now);return 0;
     });
-    if (!allowed) throw new Error('Login rate limit');
+    if(retryAfter)throw new LoginDeliveryError(code,429,retryAfter);
   }
   const verifier = randomBytes(32).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
@@ -103,9 +124,15 @@ export async function startLogin(req: Request, env: Env, secret: string, store: 
     bridge: { initiator: digest(secret, initiator), attempts: 0, claimed: false },
     sealed: seal({ verifier, email: canonicalEmail(address), visitor, expires: now + 3600000 }, secret) });
   const redirect = `${new URL(req.url).origin}/api/tarot/auth/callback?flow=${flow}`;
-  await authRequest(env, `otp?redirect_to=${encodeURIComponent(redirect)}`, {
-    email: address, create_user: true, code_challenge: challenge, code_challenge_method: 's256',
-  });
+  try {
+    await authRequest(env, `otp?redirect_to=${encodeURIComponent(redirect)}`, {
+      email: address, create_user: true, code_challenge: challenge, code_challenge_method: 's256',
+    });
+  } catch(error) {
+    // Keep the one-minute email throttle, but failed deliveries must not lock a network for an hour.
+    try {await change<{times:number[]},void>(store,networkKey,()=>({times:[]}),r=>{const i=r.times.indexOf(now);if(i>=0)r.times.splice(i,1);});} catch { /* conservative throttle on store failure */ }
+    throw error;
+  }
   return cookie(req, PENDING, seal({ flow, initiator, expires: now + 3600000 }, secret), 3600);
 }
 type Bridge = { initiator: string; attempts: number; claimed: boolean; codeHash?: string; sealed?: string; expires?: number };

@@ -6,7 +6,7 @@ import { generateGuardedReading, aiReady } from '../guarded.server';
 import { commerceStore } from './store.server';
 import { acceptPayment, allowance, carryLegacyQuota, createOrder, digest, fulfill, publicOrder, same, verifySignature, type Order } from './core.server';
 
-import { authEnabled, accountSession, startLogin, finishLogin, loginConfirmation, confirmLogin, completeLogin, loginPending, qaEmailLink, rememberedAccount, resumeLogin, forgetRemembered, clearLogin } from './auth.server';
+import { loginDeliveryFailure, authEnabled, accountSession, startLogin, finishLogin, loginConfirmation, confirmLogin, completeLogin, loginPending, qaEmailLink, rememberedAccount, resumeLogin, forgetRemembered, clearLogin } from './auth.server';
 
 import { qaAuthEnabled, QA_EMAIL } from './qa-auth.server';
 
@@ -135,7 +135,12 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
       if (raw.length > 1000) return json({}, 413);
       const { email } = z.object({ email: z.string().email().max(254) }).strict().parse(JSON.parse(raw));
       try { headers.append('set-cookie', await startLogin(request, env, secret, store, network, email, browser.owner)); }
-      catch { return json({ error: 'Laiško išsiųsti nepavyko. Palauk minutę ir bandyk dar kartą.' }, 429, headers); }
+      catch (error) {
+        const failure=loginDeliveryFailure(error);
+        console.warn('tarot_auth_start_failed',JSON.stringify({code:failure.code,status:failure.status}));
+        if(failure.retryAfter)headers.set('retry-after',String(failure.retryAfter));
+        return json({error:failure.message,code:failure.code,retryAfter:failure.retryAfter},failure.status,headers);
+      }
       return json({ sent: true }, 200, headers);
     }
     if (required && url.pathname === `${BASE}/auth/complete` && request.method === 'POST') {
