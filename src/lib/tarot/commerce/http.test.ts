@@ -22,7 +22,7 @@ function request(path: string, body?: unknown, cookie = '', ip = '192.0.2.1') {
 const signedIn = () => `tarot_account_v1=${seal({ access: 'a'.repeat(30), refresh: 'r'.repeat(30), expires: Date.now() + 3600000 }, secret)}`;
 beforeEach(() => {
   records.clear();
-  for (const [k, v] of Object.entries({ VERCEL_ENV: 'preview', TAROT_QA: 'true', TAROT_ACCOUNT_AUTH: 'true', TAROT_IDENTITY_SECRET: secret, TAROT_STRIPE_WEBHOOK_SECRET: 'test-hook', BLOB_READ_WRITE_TOKEN: 'test-blob', TAROT_AUTH_URL: 'https://auth.example.com', TAROT_AUTH_PUBLIC_KEY: 'public' })) vi.stubEnv(k, v);
+  for (const [k, v] of Object.entries({ VERCEL_ENV: 'preview', TAROT_QA: 'true', TAROT_QA_AUTH_MOCK: 'false', TAROT_ACCOUNT_AUTH: 'true', TAROT_IDENTITY_SECRET: secret, TAROT_STRIPE_WEBHOOK_SECRET: 'test-hook', BLOB_READ_WRITE_TOKEN: 'test-blob', TAROT_AUTH_URL: 'https://auth.example.com', TAROT_AUTH_PUBLIC_KEY: 'public' })) vi.stubEnv(k, v);
   vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => Response.json(user)));
 });
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });

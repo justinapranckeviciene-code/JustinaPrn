@@ -75,8 +75,8 @@ Native form confirmation uses Referrer-Policy: same-origin. no-referrer forces O
 
 ## Synthetic browser testing
 
-`TAROT_QA_AUTH_MOCK=true` is set only on the Instagram-fix preview branch, together
-with `TAROT_QA=true` and a separate `TAROT_QA_NAMESPACE`. Production unconditionally
+`TAROT_QA_AUTH_MOCK=true` is set temporarily for the isolated Instagram-fix preview build, together
+with `TAROT_QA=true` and a separate `TAROT_QA_NAMESPACE`, then disabled for future builds. Production unconditionally
 ignores the auth mock flag. The synthetic issuer accepts only qa@taro.invalid;
 its fixed demo code is 12345678, and it never sends email or calls the real issuer.
 `/api/tarot/qa/login` starts that fixture and `/api/tarot/qa/email` displays the
