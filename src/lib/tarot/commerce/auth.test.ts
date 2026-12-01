@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { accountSession, canonicalEmail, startLogin, finishLogin, confirmLogin, loginConfirmation, seal, unseal, verifiedAccount } from './auth.server';
+import { authRequest, accountSession, canonicalEmail, startLogin, finishLogin, confirmLogin, completeLogin, loginPending, loginConfirmation, seal, unseal, verifiedAccount } from './auth.server';
+import { qaAuthEnabled } from './qa-auth.server';
 import { digest } from './core.server';
 import type { Store } from './store.server';
 function memory(): Store {
@@ -74,7 +75,8 @@ describe('verified email authentication', () => {
     await store.write(`quota/${visitor}`, { free: ['old1','old2','old3'], recent: [] });
     const tokens = { access_token: 'a'.repeat(30), refresh_token: 'r'.repeat(30), expires_in: 3600 };
     const fetch = vi.fn().mockResolvedValueOnce(Response.json({})).mockResolvedValueOnce(Response.json(tokens)).mockResolvedValueOnce(Response.json(user)).mockResolvedValueOnce(Response.json(user)).mockResolvedValueOnce(Response.json(user)); vi.stubGlobal('fetch', fetch);
-    await startLogin(new Request('https://taro.example.com/api/tarot/auth/start'), env, secret, store, digest(secret,'network'), user.email, visitor);
+    const initiatingCookie = await startLogin(new Request('https://taro.example.com/api/tarot/auth/start'), env, secret, store, digest(secret,'network'), user.email, visitor);
+    const original = new Request('https://taro.example.com/api/tarot/auth/complete', {headers:{cookie:initiatingCookie.split(';')[0]!}});
     const redirect = new URL(String(fetch.mock.calls[0]![0])).searchParams.get('redirect_to')!;
     const callback = new Request(`${redirect}&code=provider-code`); // new browser: no cookie at all
     const cookies = await finishLogin(callback, env, secret, store);
@@ -82,15 +84,21 @@ describe('verified email authentication', () => {
     const confirmation = new Request('https://taro.example.com/api/tarot/auth/confirm', { headers: {cookie: cookies[0]!.split(';')[0]!} });
     const html = loginConfirmation(confirmation, secret);
     expect(html).toContain(user.email);
-    const csrf = html.match(/name="csrf" value="([a-f0-9]+)"/)![1]!;
+    const code = html.match(/readonly value="([0-9]{8})"/)![1]!;
+    expect(html).toContain('Instagram');
+    expect(loginPending(original,secret)).toBe(true);
+    expect((await accountSession(original,env,secret)).account).toBeNull();
+    expect((await accountSession(confirmation,env,secret)).account).toBeNull();
+    expect(cookies.join(';')).not.toContain('tarot_login_v1=');
+    await expect(completeLogin(confirmation, env, secret, store, code)).rejects.toThrow();
     await expect(confirmLogin(confirmation, env, secret, store, 'forged')).rejects.toThrow();
-    const issued = await confirmLogin(confirmation, env, secret, store, csrf);
+    const issued = await completeLogin(original, env, secret, store, code);
     const account = (await accountSession(req('tarot_account_v1', issued[0]!.split(';')[0]!.split('=')[1]!), env, secret)).account;
     expect(account?.email).toBe(user.email);
     expect((await store.read<{free:string[]}>(`quota/${account!.owner}`))!.value.free).toHaveLength(3);
     await expect(finishLogin(callback, env, secret, store)).rejects.toThrow('Login expired');
     fetch.mockResolvedValue(Response.json(user));
-    await expect(confirmLogin(confirmation, env, secret, store, csrf)).rejects.toThrow('Confirmation already used');
+    await expect(completeLogin(original, env, secret, store, code)).rejects.toThrow();
   });
   it('allows only one concurrent callback to claim the server verifier', async () => {
     const store = memory(); const flow = 'c'.repeat(64);
@@ -99,5 +107,53 @@ describe('verified email authentication', () => {
     const results = await Promise.allSettled([1,2].map(() => finishLogin(req('','',`?flow=${flow}&code=code`),env,secret,store)));
     expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+});
+
+async function bridgeFixture() {
+  const store = memory(), flow = 'd'.repeat(64), initiator = 'e'.repeat(64), code = '12345678';
+  const stage = { session:{access:'a'.repeat(30),refresh:'r'.repeat(30),expires:Date.now()+3600000},email:user.email,csrf:'f'.repeat(64),expires:Date.now()+600000 };
+  const key = `authflow/${digest(secret,flow)}`;
+  await store.write(key,{used:true,expires:Date.now()+3600000,sealed:'',bridge:{initiator:digest(secret,initiator),attempts:0,claimed:false,expires:stage.expires,codeHash:digest(secret,`handoff:${flow}:${code}`),sealed:seal(stage,secret)}});
+  const request = req('tarot_login_v1',seal({flow,initiator,expires:Date.now()+3600000},secret));
+  vi.stubGlobal('fetch',vi.fn().mockImplementation(async()=>Response.json(user)));
+  return {store,key,request,flow,initiator,code};
+}
+describe('Instagram code completion',()=>{
+  it('cannot enable the synthetic issuer in production even with test flags set',async()=>{
+    const live = {...env,VERCEL_ENV:'production',TAROT_QA:'true',TAROT_QA_AUTH_MOCK:'true'};
+    expect(qaAuthEnabled(live)).toBe(false);
+    const fetch=vi.fn().mockResolvedValue(Response.json({realIssuer:true}));vi.stubGlobal('fetch',fetch);
+    expect(await authRequest(live,'user',undefined,'qa-access-token-not-a-real-account')).toEqual({realIssuer:true});
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+  it('does not release a session merely because the email was verified',async()=>{
+    const f=await bridgeFixture();
+    expect((await accountSession(f.request,env,secret)).account).toBeNull();
+    expect(loginPending(f.request,secret)).toBe(true);
+  });
+  it('rejects a known code in a different initiating window',async()=>{
+    const f=await bridgeFixture();
+    const other=req('tarot_login_v1',seal({flow:f.flow,initiator:'0'.repeat(64),expires:Date.now()+10000},secret));
+    await expect(completeLogin(other,env,secret,f.store,f.code)).rejects.toThrow();
+    expect((await f.store.read<any>(f.key))!.value.bridge.attempts).toBe(0);
+  });
+  it('locks the code after five wrong guesses',async()=>{
+    const f=await bridgeFixture();
+    for(let n=0;n<5;n++)await expect(completeLogin(f.request,env,secret,f.store,'00000000')).rejects.toThrow();
+    await expect(completeLogin(f.request,env,secret,f.store,f.code)).rejects.toThrow();
+    expect((await f.store.read<any>(f.key))!.value.bridge.attempts).toBe(5);
+  });
+  it('rejects expired codes',async()=>{
+    const f=await bridgeFixture();const saved=(await f.store.read<any>(f.key))!;saved.value.bridge.expires=0;
+    await f.store.write(f.key,saved.value,saved.etag);
+    await expect(completeLogin(f.request,env,secret,f.store,f.code)).rejects.toThrow();
+  });
+  it('claims a code only once under concurrent submissions',async()=>{
+    const f=await bridgeFixture();
+    const results=await Promise.allSettled([1,2].map(()=>completeLogin(f.request,env,secret,f.store,f.code)));
+    expect(results.filter(x=>x.status==='fulfilled')).toHaveLength(1);
+    const b=(await f.store.read<any>(f.key))!.value.bridge;
+    expect(b.claimed).toBe(true);expect(b.sealed).toBe('');expect(b.codeHash).toBe('');
   });
 });

@@ -22,11 +22,48 @@ function request(path: string, body?: unknown, cookie = '', ip = '192.0.2.1') {
 const signedIn = () => `tarot_account_v1=${seal({ access: 'a'.repeat(30), refresh: 'r'.repeat(30), expires: Date.now() + 3600000 }, secret)}`;
 beforeEach(() => {
   records.clear();
-  for (const [k, v] of Object.entries({ VERCEL_ENV: 'preview', TAROT_QA: 'true', TAROT_ACCOUNT_AUTH: 'true', TAROT_IDENTITY_SECRET: secret, TAROT_STRIPE_WEBHOOK_SECRET: 'test-hook', BLOB_READ_WRITE_TOKEN: 'test-blob', TAROT_AUTH_URL: 'https://auth.example.com', TAROT_AUTH_PUBLIC_KEY: 'public' })) vi.stubEnv(k, v);
+  for (const [k, v] of Object.entries({ VERCEL_ENV: 'preview', TAROT_QA: 'true', TAROT_QA_AUTH_MOCK: 'false', TAROT_ACCOUNT_AUTH: 'true', TAROT_IDENTITY_SECRET: secret, TAROT_STRIPE_WEBHOOK_SECRET: 'test-hook', BLOB_READ_WRITE_TOKEN: 'test-blob', TAROT_AUTH_URL: 'https://auth.example.com', TAROT_AUTH_PUBLIC_KEY: 'public' })) vi.stubEnv(k, v);
   vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => Response.json(user)));
 });
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 describe('account-only order HTTP boundary', () => {
+  it('completes the two-window code flow in the original window and preserves its allowance', async () => {
+    vi.stubEnv('TAROT_QA_AUTH_MOCK','true');
+    const cookies = (old: string, response: Response) => {
+      const jar = new Map(old.split(';').map(c=>c.trim()).filter(Boolean).map(c=>[c.slice(0,c.indexOf('=')),c.slice(c.indexOf('=')+1)]));
+      for (const raw of response.headers.getSetCookie()) {
+        const c=raw.split(';')[0]!, i=c.indexOf('=');
+        if(raw.includes('Max-Age=0'))jar.delete(c.slice(0,i));else jar.set(c.slice(0,i),c.slice(i+1));
+      }
+      return [...jar].map(([k,v])=>`${k}=${v}`).join('; ');
+    };
+    const start=await commerceHttp(request('qa/login'));
+    expect(start?.status).toBe(303);
+    const original=cookies('',start!);
+    const mail=await commerceHttp(request('qa/email',undefined,original));
+    const link=(await mail!.text()).match(/href="([^"]+)"/)![1]!.replace('/api/tarot/','');
+    const returned=await commerceHttp(request(link)); // email opens without original cookies
+    expect(returned?.headers.get('location')).toBe('/api/tarot/auth/confirm');
+    const mailWindow=cookies('',returned!);
+    const codePage=await commerceHttp(request('auth/confirm',undefined,mailWindow));
+    expect(await codePage?.text()).toContain('12345678');
+    const before=await (await commerceHttp(request('access',undefined,original)))!.json();
+    expect(before).toMatchObject({signedIn:false,loginPending:true});
+    expect((await commerceHttp(request('auth/complete',{code:'12345678'},mailWindow)))?.status).toBe(400);
+    const completed=await commerceHttp(request('auth/complete',{code:'12345678'},original));
+    expect(completed?.status).toBe(200);
+    const signedIn=cookies(original,completed!);
+    const access=await(await commerceHttp(request('access',undefined,signedIn)))!.json();
+    expect(access).toMatchObject({signedIn:true,loginPending:false,remaining:3,testAuth:true});
+    const order=await(await commerceHttp(request('orders',{requestId:crypto.randomUUID(),input},signedIn)))!.json();
+    expect(order.state).toBe('done');expect(order.result.reading.direct).toContain('BANDOMOJI');
+    expect((await(await commerceHttp(request('access',undefined,signedIn)))!.json()).remaining).toBe(2);
+  });
+  it('does not expose test login or test mail routes in production',async()=>{
+    vi.stubEnv('VERCEL_ENV','production');vi.stubEnv('TAROT_QA_AUTH_MOCK','true');
+    expect((await commerceHttp(request('qa/login')))?.status).toBe(404);
+    expect((await commerceHttp(request('qa/email')))?.status).toBe(404);
+  });
   it('refuses anonymous orders even with a claimed email and signedIn flag', async () => {
     const r = await commerceHttp(request('orders', { requestId: crypto.randomUUID(), input, email: user.email, signedIn: true }));
     expect(r?.status).toBe(401); expect(records.size).toBe(0);

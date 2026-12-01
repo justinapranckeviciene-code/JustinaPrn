@@ -6,7 +6,9 @@ import { generateGuardedReading, aiReady } from '../guarded.server';
 import { commerceStore } from './store.server';
 import { acceptPayment, allowance, carryLegacyQuota, createOrder, digest, fulfill, publicOrder, same, verifySignature, type Order } from './core.server';
 
-import { authEnabled, accountSession, startLogin, finishLogin, loginConfirmation, confirmLogin, clearLogin } from './auth.server';
+import { authEnabled, accountSession, startLogin, finishLogin, loginConfirmation, confirmLogin, completeLogin, loginPending, qaEmailLink, clearLogin } from './auth.server';
+
+import { qaAuthEnabled, QA_EMAIL } from './qa-auth.server';
 
 const BASE = '/api/tarot';
 const COOKIE = 'tarot_visitor_v1';
@@ -66,6 +68,14 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
     const { network, cookie, deviceToken } = browser;
     const headers = new Headers({ 'set-cookie': cookie });
     const required = authEnabled(env);
+    if (qa && qaAuthEnabled(env) && url.pathname === `${BASE}/qa/login` && request.method === 'GET') {
+      headers.append('set-cookie', await startLogin(request, env, secret, store, network, QA_EMAIL, browser.owner));
+      headers.set('location', '/'); return new Response(null, {status:303,headers});
+    }
+    if (qa && qaAuthEnabled(env) && url.pathname === `${BASE}/qa/email` && request.method === 'GET') {
+      headers.set('content-type','text/html; charset=utf-8');
+      return new Response(`<!doctype html><html lang="lt"><meta charset="utf-8"><title>Bandomasis laiškas</title><h1>BANDOMASIS LAIŠKAS</h1><p>Niekam nesiųstas. Tik sintetinė paskyra.</p><a href="${qaEmailLink(request,env,secret)}">Patvirtinti bandomąjį el. paštą</a></html>`,{headers});
+    }
     // Harmless preview-only browser regression fixture: no auth, mail or AI calls.
     if (qa && url.pathname === `${BASE}/qa/form-origin`) {
       if (request.method === 'POST') return json({ sameOrigin: request.headers.get('origin') === url.origin });
@@ -90,8 +100,9 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
           // no-referrer turns Origin into null for native form POSTs. Keep the
           // same-origin check and CSRF token intact while allowing this form.
           headers.set('referrer-policy', 'same-origin');
-          headers.set('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
-          return new Response(loginConfirmation(request, secret), { headers });
+          const nonce = randomUUID().replaceAll('-', '');
+          headers.set('content-security-policy', `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`);
+          return new Response(loginConfirmation(request, secret, nonce), { headers });
         } catch { headers.set('location', '/?login=failed'); return new Response(null, { status: 303, headers }); }
       }
       if (request.method !== 'POST' || request.headers.get('origin') !== url.origin || !request.headers.get('content-type')?.startsWith('application/x-www-form-urlencoded')) {
@@ -113,9 +124,9 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
     const owner = required ? account?.owner : browser.owner;
     if (url.pathname === `${BASE}/access` && request.method === 'GET') {
       if (account) await carryLegacyQuota(store, account.owner, browser.owner);
-      return json({ deviceToken, authRequired: required, signedIn: Boolean(account), email: account?.masked,
+      return json({ deviceToken, authRequired: required, signedIn: Boolean(account), email: account?.masked, loginPending: required && !account && loginPending(request, secret),
         remaining: owner ? await allowance(store, owner, required ? owner : network) : 0,
-        ready: qa || aiReady(env), preview: !live }, 200, headers);
+        ready: qa || aiReady(env), preview: !live, testAuth: qaAuthEnabled(env) }, 200, headers);
     }
     // Every browser mutation is same-origin, JSON-only, and cookie-bound.
     if (request.method === 'POST' && (request.headers.get('origin') !== url.origin || !request.headers.get('content-type')?.startsWith('application/json'))) return json({ error: 'Invalid origin' }, 403);
@@ -126,6 +137,15 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
       try { headers.append('set-cookie', await startLogin(request, env, secret, store, network, email, browser.owner)); }
       catch { return json({ error: 'Laiško išsiųsti nepavyko. Palauk minutę ir bandyk dar kartą.' }, 429, headers); }
       return json({ sent: true }, 200, headers);
+    }
+    if (required && url.pathname === `${BASE}/auth/complete` && request.method === 'POST') {
+      const raw = await request.text();
+      if (raw.length > 200) return json({}, 413);
+      try {
+        const { code } = z.object({ code: z.string().regex(/^\d{8}$/) }).strict().parse(JSON.parse(raw));
+        for (const c of await completeLogin(request, env, secret, store, code)) headers.append('set-cookie', c);
+        return json({ signedIn: true }, 200, headers);
+      } catch { return json({ error: 'Kodas neteisingas, nebegalioja arba įvestas kitame lange. Grįžk į tą TARO langą, kuriame įvedei el. paštą. Po 5 neteisingų bandymų paprašyk naujo laiško.' }, 400, headers); }
     }
     if (required && url.pathname === `${BASE}/auth/logout` && request.method === 'POST') {
       for (const c of clearLogin(request)) headers.append('set-cookie', c);
