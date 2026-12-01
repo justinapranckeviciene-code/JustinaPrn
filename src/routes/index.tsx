@@ -34,7 +34,7 @@ type OrderView = {
   state: string; free: boolean; paid: boolean; retryable: boolean;
   paymentUrl: string | null; result?: InterpretResult;
 };
-type Access = { remaining: number; ready: boolean; preview: boolean; authRequired?: boolean; signedIn?: boolean; email?: string; loginPending?: boolean; testAuth?: boolean };
+type Access = { remaining: number; ready: boolean; preview: boolean; authRequired?: boolean; signedIn?: boolean; email?: string; loginPending?: boolean; testAuth?: boolean; rememberedEmail?: string | null };
 type AiState =
   | { status: "idle" }
   | { status: "loading" }
@@ -64,6 +64,7 @@ function Index() {
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginCode, setLoginCode] = useState('');
   const [emailSent, setEmailSent] = useState(false);
+  const [differentAccount,setDifferentAccount] = useState(false);
   const [question, setQuestion] = useState("");
   const [cards, setCards] = useState<DrawnCard[] | null>(null);
   const [flipped, setFlipped] = useState<boolean[]>([]);
@@ -157,9 +158,22 @@ function Index() {
     } catch (e) { setLoginStatus(e instanceof Error ? e.message : 'Nepavyko patvirtinti kodo.'); }
     finally { setLoginBusy(false); }
   }
+  async function resumeAccount() {
+    if(loginBusy)return;setLoginBusy(true);setLoginStatus('');
+    try {await api('auth/resume',{});await refreshAccess();setEmailSent(false);setDifferentAccount(false);setLoginStatus('Prisijungei be naujo kodo.');}
+    catch(e){setLoginStatus(e instanceof Error?e.message:'Patvirtink el. paštą iš naujo.');setDifferentAccount(true);}
+    finally{setLoginBusy(false);}
+  }
+  async function forgetAccount() {
+    if(busy.current || (order?.paid && order.state!=='done') || loginBusy)return;
+    setLoginBusy(true);
+    try {await api('auth/forget',{});reset();setEmailSent(false);setDifferentAccount(false);setLoginCode('');setEmail('');await refreshAccess();setLoginStatus('Paskyra šiame įrenginyje pamiršta.');}
+    catch(e){setLoginStatus(e instanceof Error?e.message:'Pabandyk dar kartą.');}
+    finally{setLoginBusy(false);}
+  }
   async function signOut() {
     if (busy.current || (order?.paid && order.state !== 'done')) return;
-    await api('auth/logout', {}); reset(); await refreshAccess();
+    await api('auth/logout', {}); reset(); setEmailSent(false);setDifferentAccount(false);setLoginStatus('');await refreshAccess();
   }
   function start() {
     if (!valid || busy.current) return;
@@ -205,7 +219,17 @@ function Index() {
         {access?.preview && <p className="mt-3 text-center text-sm text-gold">BANDOMOJI VERSIJA. {access.testAuth ? 'Laiškai imituojami. ' : ''}AI užklausos ir tikri mokėjimai nevykdomi.</p>}
         {access?.authRequired && (
           <section className="mt-5 rounded-xl border border-gold/30 bg-card/60 p-4 text-sm" aria-label="El. pašto patvirtinimas">
-            {access.signedIn ? <div className="flex items-center justify-between gap-3"><p>El. paštas patvirtintas: {access.email}</p><button className="text-gold underline" onClick={() => void signOut()} disabled={ai.status === 'loading' || Boolean(order?.paid && order.state !== 'done')}>Atsijungti</button></div> : <>
+            {access.signedIn ? <>
+              <div className="flex items-center justify-between gap-3"><p>El. paštas patvirtintas: {access.email}</p><button className="text-gold underline" onClick={() => void signOut()} disabled={ai.status === 'loading' || Boolean(order?.paid && order.state !== 'done')}>Atsijungti</button></div>
+              <p className="mt-3 text-xs text-muted-foreground">Paskyra prisiminta šiame įrenginyje iki 30 dienų. Grįžus galėsi tęsti be naujo kodo.</p>
+              <button className="mt-2 text-xs text-gold underline" onClick={() => void forgetAccount()} disabled={loginBusy || ai.status==='loading' || Boolean(order?.paid && order.state!=='done')}>Pamiršti paskyrą šiame įrenginyje</button>
+            </> : access.rememberedEmail && !differentAccount && !emailSent ? <>
+              <p className="font-display text-xl text-gold">Sugrįžai į TARO</p>
+              <p className="mt-2 text-muted-foreground">Šis įrenginys prisimena tavo patvirtintą paskyrą. Naujo kodo nereikia.</p>
+              <Button className="mt-4 w-full" onClick={() => void resumeAccount()} disabled={loginBusy}>{loginBusy?'JUNGIAMA…':`TĘSTI KAIP ${access.rememberedEmail}`}</Button>
+              <button className="mt-3 w-full text-gold underline" onClick={() => {setDifferentAccount(true);setLoginStatus('');}} disabled={loginBusy}>Prisijungti kitu el. paštu</button>
+              <button className="mt-3 w-full text-xs text-muted-foreground underline" onClick={() => void forgetAccount()} disabled={loginBusy}>Pamiršti paskyrą šiame įrenginyje</button>
+            </> : <>
               <p className="font-display text-xl text-gold">3 nemokami klausimai tavo paskyrai</p>
               <p className="mt-2 text-muted-foreground">Laiške paspausk patvirtinimo nuorodą. Atsivėrusiame puslapyje bus kodas — įvesk jį čia. Prisijungsi šiame lange, taip pat ir „Instagram“. Nemokami klausimai nesikartoja kasdien.</p>
               {!emailSent ? <form className="mt-3 space-y-3" onSubmit={e => { e.preventDefault(); void sendLogin(); }}>

@@ -58,6 +58,25 @@ describe('account-only order HTTP boundary', () => {
     const order=await(await commerceHttp(request('orders',{requestId:crypto.randomUUID(),input},signedIn)))!.json();
     expect(order.state).toBe('done');expect(order.result.reading.direct).toContain('BANDOMOJI');
     expect((await(await commerceHttp(request('access',undefined,signedIn)))!.json()).remaining).toBe(2);
+    for(let n=0;n<2;n++)await commerceHttp(request('orders',{requestId:crypto.randomUUID(),input},signedIn));
+    let active=signedIn;
+    for(let n=0;n<2;n++){
+      const logout=await commerceHttp(request('auth/logout',{},active));
+      const remembered=cookies(active,logout!);
+      const out=await(await commerceHttp(request('access',undefined,remembered)))!.json();
+      expect(out).toMatchObject({signedIn:false,rememberedEmail:'qa…@taro.invalid'});
+      const resumed=await commerceHttp(request('auth/resume',{},remembered));
+      expect(resumed?.status).toBe(200);active=cookies(remembered,resumed!);
+      const back=await(await commerceHttp(request('access',undefined,active)))!.json();
+      expect(back).toMatchObject({signedIn:true,remaining:0});
+      const paid=await(await commerceHttp(request('orders',{requestId:crypto.randomUUID(),input},active)))!.json();
+      expect(paid.state).toBe('payment');
+    }
+    const forgotten=await commerceHttp(request('auth/forget',{},active));
+    expect(forgotten?.status).toBe(200);
+    const cleared=cookies(active,forgotten!);
+    expect((await(await commerceHttp(request('access',undefined,cleared)))!.json()).rememberedEmail).toBeNull();
+    expect((await commerceHttp(request('auth/resume',{},active)))?.status).toBe(400);
   });
   it('does not expose test login or test mail routes in production',async()=>{
     vi.stubEnv('VERCEL_ENV','production');vi.stubEnv('TAROT_QA_AUTH_MOCK','true');
