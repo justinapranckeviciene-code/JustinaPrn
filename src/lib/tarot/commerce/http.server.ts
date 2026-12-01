@@ -6,7 +6,7 @@ import { generateGuardedReading, aiReady } from '../guarded.server';
 import { commerceStore } from './store.server';
 import { acceptPayment, allowance, carryLegacyQuota, createOrder, digest, fulfill, publicOrder, same, verifySignature, type Order } from './core.server';
 
-import { authEnabled, accountSession, startLogin, finishLogin, clearLogin } from './auth.server';
+import { authEnabled, accountSession, startLogin, finishLogin, loginConfirmation, confirmLogin, clearLogin } from './auth.server';
 
 const BASE = '/api/tarot';
 const COOKIE = 'tarot_visitor_v1';
@@ -68,10 +68,28 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
     const required = authEnabled(env);
     if (required && url.pathname === `${BASE}/auth/callback` && request.method === 'GET') {
       try {
-        for (const c of await finishLogin(request, env, secret)) headers.append('set-cookie', c);
-        headers.set('location', '/?login=success');
+        for (const c of await finishLogin(request, env, secret, store)) headers.append('set-cookie', c);
+        headers.set('location', `${BASE}/auth/confirm`);
       } catch { headers.set('location', '/?login=failed'); }
       for (const [k, v] of Object.entries(noStore)) headers.set(k, v);
+      return new Response(null, { status: 303, headers });
+    }
+    if (required && url.pathname === `${BASE}/auth/confirm`) {
+      for (const [k, v] of Object.entries(noStore)) headers.set(k, v);
+      if (request.method === 'GET') {
+        try {
+          headers.set('content-type', 'text/html; charset=utf-8');
+          headers.set('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+          return new Response(loginConfirmation(request, secret), { headers });
+        } catch { headers.set('location', '/?login=failed'); return new Response(null, { status: 303, headers }); }
+      }
+      if (request.method !== 'POST' || request.headers.get('origin') !== url.origin || !request.headers.get('content-type')?.startsWith('application/x-www-form-urlencoded')) return json({}, 403);
+      const body = await request.text();
+      if (body.length > 200) return json({}, 413);
+      try {
+        for (const c of await confirmLogin(request, env, secret, store, new URLSearchParams(body).get('csrf') ?? '')) headers.append('set-cookie', c);
+        headers.set('location', '/?login=success');
+      } catch { headers.set('location', '/?login=failed'); }
       return new Response(null, { status: 303, headers });
     }
     const session = required ? await accountSession(request, env, secret) : { account: null, cookies: [] };
@@ -90,7 +108,7 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
       const raw = await request.text();
       if (raw.length > 1000) return json({}, 413);
       const { email } = z.object({ email: z.string().email().max(254) }).strict().parse(JSON.parse(raw));
-      try { headers.append('set-cookie', await startLogin(request, env, secret, store, network, email)); }
+      try { headers.append('set-cookie', await startLogin(request, env, secret, store, network, email, browser.owner)); }
       catch { return json({ error: 'Laiško išsiųsti nepavyko. Palauk minutę ir bandyk dar kartą.' }, 429, headers); }
       return json({ sent: true }, 200, headers);
     }

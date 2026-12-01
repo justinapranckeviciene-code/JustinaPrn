@@ -1,11 +1,12 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { digest } from './core.server';
+import { digest, carryLegacyQuota } from './core.server';
 import { change, type Store } from './store.server';
 
 type Env = Record<string, string | undefined>;
 const SESSION = 'tarot_account_v1';
 const PENDING = 'tarot_login_v1';
+const STAGED = 'tarot_login_confirm_v1';
 const Email = z.string().trim().email().max(254);
 const Tokens = z.object({ access_token: z.string().min(20).max(8192), refresh_token: z.string().min(10).max(1024), expires_in: z.number().positive() });
 type Session = { access: string; refresh: string; expires: number };
@@ -74,7 +75,7 @@ export async function accountSession(req: Request, env: Env, secret: string) {
     return { account: verifiedAccount(await authRequest(env, 'user', undefined, session.access), secret), cookies };
   } catch { return { account: null, cookies: [cookie(req, SESSION, '', 0)] }; }
 }
-export async function startLogin(req: Request, env: Env, secret: string, store: Store, network: string, email: string) {
+export async function startLogin(req: Request, env: Env, secret: string, store: Store, network: string, email: string, visitor?: string) {
   const address = Email.parse(email).toLowerCase();
   const now = Date.now();
   for (const [subject, max, window] of [[network, 5, 3600000], [digest(secret, `login-email:${canonicalEmail(address)}`), 1, 60000]] as const) {
@@ -87,19 +88,65 @@ export async function startLogin(req: Request, env: Env, secret: string, store: 
   }
   const verifier = randomBytes(32).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
-  const redirect = `${new URL(req.url).origin}/api/tarot/auth/callback`;
+  const flow = randomBytes(32).toString('hex');
+  await store.write(`authflow/${digest(secret, flow)}`, { used: false, expires: now + 3600000,
+    sealed: seal({ verifier, email: canonicalEmail(address), visitor, expires: now + 3600000 }, secret) });
+  const redirect = `${new URL(req.url).origin}/api/tarot/auth/callback?flow=${flow}`;
   await authRequest(env, `otp?redirect_to=${encodeURIComponent(redirect)}`, {
     email: address, create_user: true, code_challenge: challenge, code_challenge_method: 's256',
   });
-  return cookie(req, PENDING, seal({ verifier, email: canonicalEmail(address), expires: now + 3600000 }, secret), 3600);
+  return cookie(req, PENDING, '', 0);
 }
-export async function finishLogin(req: Request, env: Env, secret: string) {
-  const pending = unseal<{ verifier: string; email: string; expires: number }>(cookieValue(req, PENDING), secret);
-  const code = new URL(req.url).searchParams.get('code');
-  if (!pending || pending.expires < Date.now() || !code || code.length > 2048) throw new Error('Login expired');
+type Flow = { used: boolean; expires: number; sealed: string };
+type Staged = { session: Session; email: string; csrf: string; expires: number; visitor?: string };
+export async function finishLogin(req: Request, env: Env, secret: string, store: Store) {
+  const url = new URL(req.url);
+  const flow = url.searchParams.get('flow');
+  const code = url.searchParams.get('code');
+  if (!flow || !/^[a-f0-9]{64}$/.test(flow) || !code || code.length > 2048) throw new Error('Login expired');
+  const key = `authflow/${digest(secret, flow)}`;
+  const snapshot = await store.read<Flow>(key);
+  if (!snapshot || snapshot.value.used || snapshot.value.expires < Date.now()) throw new Error('Login expired');
+  const pending = unseal<{ verifier: string; email: string; expires: number; visitor?: string }>(snapshot.value.sealed, secret);
+  if (!pending || pending.expires < Date.now()) throw new Error('Login expired');
+  const claimed = await change<Flow, boolean>(store, key, () => snapshot.value, f => {
+    if (f.used || f.expires < Date.now()) return false;
+    f.used = true; f.sealed = ''; return true;
+  });
+  if (!claimed) throw new Error('Login already used');
   const t = Tokens.parse(await authRequest(env, 'token?grant_type=pkce', { auth_code: code, code_verifier: pending.verifier }));
-  const account = verifiedAccount(await authRequest(env, 'user', undefined, t.access_token), secret);
+  const rawUser = await authRequest(env, 'user', undefined, t.access_token);
+  const account = verifiedAccount(rawUser, secret);
   if (account.email !== pending.email) throw new Error('Email mismatch');
-  return [cookie(req, SESSION, seal({ access: t.access_token, refresh: t.refresh_token, expires: Date.now() + t.expires_in * 1000 }, secret), 2592000), cookie(req, PENDING, '', 0)];
+  // The verifier lives in the encrypted server flow, so mail may open in another browser.
+  // Do not log that browser into an account until it explicitly confirms the email.
+  const stage = { session: { access: t.access_token, refresh: t.refresh_token, expires: Date.now() + t.expires_in * 1000 },
+    email: Email.parse(rawUser.email), csrf: randomBytes(32).toString('hex'), expires: Date.now() + 600000,
+    ...(pending.visitor ? { visitor: pending.visitor } : {}) };
+  return [cookie(req, STAGED, seal(stage, secret), 600), cookie(req, PENDING, '', 0)];
 }
-export const clearLogin = (req: Request) => [cookie(req, SESSION, '', 0), cookie(req, PENDING, '', 0)];
+function staged(req: Request, secret: string) {
+  const value = unseal<Staged>(cookieValue(req, STAGED), secret);
+  if (!value || value.expires < Date.now() || !/^[a-f0-9]{64}$/.test(value.csrf)) throw new Error('Login expired');
+  Email.parse(value.email); return value;
+}
+export function loginConfirmation(req: Request, secret: string) {
+  const stage = staged(req, secret);
+  const escape = (text: string) => text.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+  return `<!doctype html><html lang="lt"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Patvirtink prisijungimą · mom_justina</title><style>body{background:#15121d;color:#eee;font:18px system-ui;margin:0;padding:48px 24px}main{max-width:480px;margin:auto}h1{color:#dac18c}button{background:#dac18c;border:0;border-radius:8px;padding:16px;width:100%;font:inherit;margin-top:24px}p{line-height:1.6;overflow-wrap:anywhere}a{color:#dac18c}</style><main><h1>El. paštas patvirtintas</h1><p>Prisijungsi kaip <strong>${escape(stage.email)}</strong>.</p><p>Jei tai tavo el. paštas, tęsk į TARO. Slaptažodžio nereikia.</p><form method="post" action="/api/tarot/auth/confirm"><input type="hidden" name="csrf" value="${stage.csrf}"><button type="submit">TĘSTI Į TARO</button></form><p><a href="/">Tai ne mano el. paštas</a></p></main></html>`;
+}
+export async function confirmLogin(req: Request, env: Env, secret: string, store: Store, csrf: string) {
+  const stage = staged(req, secret);
+  if (csrf !== stage.csrf) throw new Error('Invalid confirmation');
+  const account = verifiedAccount(await authRequest(env, 'user', undefined, stage.session.access), secret);
+  if (account.email !== canonicalEmail(stage.email)) throw new Error('Email mismatch');
+  if (stage.visitor && /^[a-f0-9]{64}$/.test(stage.visitor)) await carryLegacyQuota(store, account.owner, stage.visitor);
+  // Single-use confirmation even when two browser requests arrive together.
+  const key = `authconfirm/${digest(secret, stage.csrf)}`;
+  const accepted = await change<{ used: boolean }, boolean>(store, key, () => ({ used: false }), c => {
+    if (c.used) return false; c.used = true; return true;
+  });
+  if (!accepted) throw new Error('Confirmation already used');
+  return [cookie(req, SESSION, seal(stage.session, secret), 2592000), cookie(req, STAGED, '', 0)];
+}
+export const clearLogin = (req: Request) => [cookie(req, SESSION, '', 0), cookie(req, PENDING, '', 0), cookie(req, STAGED, '', 0)];

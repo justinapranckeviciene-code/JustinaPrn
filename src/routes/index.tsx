@@ -92,7 +92,7 @@ function Index() {
         const login = new URLSearchParams(window.location.search).get('login');
         if (login) {
           window.history.replaceState(null, '', '/');
-          setLoginStatus(login === 'failed' ? 'Patvirtinimo nuoroda nebegalioja arba atidaryta kitoje naršyklėje. Paprašyk naujos nuorodos čia.' : 'El. paštas patvirtintas.');
+          setLoginStatus(login === 'failed' ? 'Patvirtinimo nuoroda nebegalioja arba jau panaudota. Paprašyk naujos nuorodos čia.' : 'El. paštas patvirtintas.');
           try {
             const draft = JSON.parse(sessionStorage.getItem('tarot-login-draft') ?? 'null');
             sessionStorage.removeItem('tarot-login-draft');
@@ -138,7 +138,7 @@ function Index() {
     try {
       sessionStorage.setItem('tarot-login-draft', JSON.stringify({ question, cards: cards?.map(c => c.id) }));
       await api('auth/start', { email: email.trim() });
-      setLoginStatus('Patvirtinimo nuoroda išsiųsta į el. paštą. Patikrink ir šlamšto aplanką. Atidaryk nuorodą šioje pačioje naršyklėje.');
+      setLoginStatus('Patvirtinimo nuoroda išsiųsta į el. paštą. Patikrink ir šlamšto aplanką. Laiške paspausk nuorodą, tada „TĘSTI Į TARO“.');
     } catch (e) { setLoginStatus(e instanceof Error ? e.message : 'Laiško išsiųsti nepavyko.'); }
     finally { setLoginBusy(false); }
   }
