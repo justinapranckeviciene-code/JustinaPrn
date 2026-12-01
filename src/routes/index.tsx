@@ -34,7 +34,7 @@ type OrderView = {
   state: string; free: boolean; paid: boolean; retryable: boolean;
   paymentUrl: string | null; result?: InterpretResult;
 };
-type Access = { remaining: number; ready: boolean; preview: boolean; authRequired?: boolean; signedIn?: boolean; email?: string; loginPending?: boolean; testAuth?: boolean };
+type Access = { remaining: number; ready: boolean; preview: boolean; authRequired?: boolean; signedIn?: boolean; email?: string; loginPending?: boolean; testAuth?: boolean; directEmailCode?: boolean };
 type AiState =
   | { status: "idle" }
   | { status: "loading" }
@@ -140,9 +140,9 @@ function Index() {
     setLoginBusy(true); setLoginStatus('');
     try {
       try { sessionStorage.setItem('tarot-login-draft', JSON.stringify({ question, cards: cards?.map(c => c.id) })); } catch { /* continue with the first-party cookie */ }
-      await api('auth/start', { email: email.trim() });
+      const sent = await api<{directEmailCode?:boolean}>('auth/start', { email: email.trim() });
       setEmailSent(true); setLoginCode('');
-      setLoginStatus('Laiškas išsiųstas. Paspausk naujausio laiško nuorodą, nukopijuok atsivėrusiame puslapyje rodomą kodą ir grįžk į šį TARO langą. Jei Gmail slepia laišką, spausk „Rodyti citatą“.');
+      setLoginStatus(sent.directEmailCode ? 'Laiškas išsiųstas. Įvesk kodą iš naujausio laiško šiame TARO lange. Jokių nuorodų spausti nereikia.' : 'Laiškas išsiųstas. Paspausk naujausio laiško nuorodą, nukopijuok atsivėrusiame puslapyje rodomą kodą ir grįžk į šį TARO langą. Jei Gmail slepia laišką, spausk „Rodyti citatą“.');
     } catch (e) { setLoginStatus(e instanceof Error ? e.message : 'Laiško išsiųsti nepavyko.'); }
     finally { setLoginBusy(false); }
   }
@@ -207,11 +207,11 @@ function Index() {
           <section className="mt-5 rounded-xl border border-gold/30 bg-card/60 p-4 text-sm" aria-label="El. pašto patvirtinimas">
             {access.signedIn ? <div className="flex items-center justify-between gap-3"><p>El. paštas patvirtintas: {access.email}</p><button className="text-gold underline" onClick={() => void signOut()} disabled={ai.status === 'loading' || Boolean(order?.paid && order.state !== 'done')}>Atsijungti</button></div> : <>
               <p className="font-display text-xl text-gold">3 nemokami klausimai tavo paskyrai</p>
-              <p className="mt-2 text-muted-foreground">Laiške paspausk patvirtinimo nuorodą. Atsivėrusiame puslapyje bus kodas — įvesk jį čia. Prisijungsi šiame lange, taip pat ir „Instagram“. Nemokami klausimai nesikartoja kasdien.</p>
+              <p className="mt-2 text-muted-foreground">{access.directEmailCode ? 'Į el. paštą atsiųsime 8 skaitmenų kodą. Įvesk jį čia ir prisijungsi šiame lange, taip pat ir „Instagram“.' : 'Laiške paspausk patvirtinimo nuorodą. Atsivėrusiame puslapyje bus kodas — įvesk jį čia. Prisijungsi šiame lange, taip pat ir „Instagram“.'} Nemokami klausimai nesikartoja kasdien.</p>
               {!emailSent ? <form className="mt-3 space-y-3" onSubmit={e => { e.preventDefault(); void sendLogin(); }}>
                 <label htmlFor="login-email" className="block">Tavo el. paštas</label>
                 <input id="login-email" type="email" autoComplete="email" required maxLength={254} value={email} onChange={e => setEmail(e.target.value)} className="min-h-11 w-full rounded-md border border-border bg-card px-3 text-base" />
-                <Button type="submit" className="w-full" disabled={loginBusy}>{loginBusy ? 'SIUNČIAMA…' : 'GAUTI PATVIRTINIMO LAIŠKĄ'}</Button>
+                <Button type="submit" className="w-full" disabled={loginBusy}>{loginBusy ? 'SIUNČIAMA…' : access.directEmailCode ? 'GAUTI PRISIJUNGIMO KODĄ' : 'GAUTI PATVIRTINIMO LAIŠKĄ'}</Button>
               </form> : <form className="mt-3 space-y-3" onSubmit={e => { e.preventDefault(); void submitLoginCode(); }}>
                 <label htmlFor="login-code" className="block">Įvesk 8 skaitmenų kodą</label>
                 <input id="login-code" type="text" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{8}" required maxLength={8} value={loginCode} onChange={e => setLoginCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 8))} className="min-h-12 w-full rounded-md border border-border bg-card px-3 text-center font-mono text-2xl tracking-widest" />

@@ -6,9 +6,11 @@ import { generateGuardedReading, aiReady } from '../guarded.server';
 import { commerceStore } from './store.server';
 import { acceptPayment, allowance, carryLegacyQuota, createOrder, digest, fulfill, publicOrder, same, verifySignature, type Order } from './core.server';
 
-import { authEnabled, accountSession, startLogin, finishLogin, loginConfirmation, confirmLogin, completeLogin, loginPending, qaEmailLink, clearLogin } from './auth.server';
+import { authEnabled, accountSession, startLogin, finishLogin, loginConfirmation, confirmLogin, completeLogin, loginPending, qaEmailLink, revokeLogin, clearLogin } from './auth.server';
 
 import { qaAuthEnabled, QA_EMAIL } from './qa-auth.server';
+
+import { gmailEnabled } from './gmail.server';
 
 const BASE = '/api/tarot';
 const COOKIE = 'tarot_visitor_v1';
@@ -118,13 +120,13 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
       } catch { headers.set('location', '/?login=failed'); }
       return new Response(null, { status: 303, headers });
     }
-    const session = required ? await accountSession(request, env, secret) : { account: null, cookies: [] };
+    const session = required ? await accountSession(request, env, secret, store) : { account: null, cookies: [] };
     for (const c of session.cookies) headers.append('set-cookie', c);
     const account = session.account;
     const owner = required ? account?.owner : browser.owner;
     if (url.pathname === `${BASE}/access` && request.method === 'GET') {
       if (account) await carryLegacyQuota(store, account.owner, browser.owner);
-      return json({ deviceToken, authRequired: required, signedIn: Boolean(account), email: account?.masked, loginPending: required && !account && loginPending(request, secret),
+      return json({ deviceToken, authRequired: required, signedIn: Boolean(account), email: account?.masked, directEmailCode: gmailEnabled(env), loginPending: required && !account && loginPending(request, secret),
         remaining: owner ? await allowance(store, owner, required ? owner : network) : 0,
         ready: qa || aiReady(env), preview: !live, testAuth: qaAuthEnabled(env) }, 200, headers);
     }
@@ -136,7 +138,7 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
       const { email } = z.object({ email: z.string().email().max(254) }).strict().parse(JSON.parse(raw));
       try { headers.append('set-cookie', await startLogin(request, env, secret, store, network, email, browser.owner)); }
       catch { return json({ error: 'Laiško išsiųsti nepavyko. Palauk minutę ir bandyk dar kartą.' }, 429, headers); }
-      return json({ sent: true }, 200, headers);
+      return json({ sent: true, directEmailCode: gmailEnabled(env) }, 200, headers);
     }
     if (required && url.pathname === `${BASE}/auth/complete` && request.method === 'POST') {
       const raw = await request.text();
@@ -148,6 +150,7 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
       } catch { return json({ error: 'Kodas neteisingas, nebegalioja arba įvestas kitame lange. Grįžk į tą TARO langą, kuriame įvedei el. paštą. Po 5 neteisingų bandymų paprašyk naujo laiško.' }, 400, headers); }
     }
     if (required && url.pathname === `${BASE}/auth/logout` && request.method === 'POST') {
+      await revokeLogin(request,secret,store);
       for (const c of clearLogin(request)) headers.append('set-cookie', c);
       return json({ signedOut: true }, 200, headers);
     }

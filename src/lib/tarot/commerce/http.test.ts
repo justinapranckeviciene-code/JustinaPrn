@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { seal, verifiedAccount } from './auth.server';
 import { digest, type Order } from './core.server';
 const records = vi.hoisted(() => new Map<string, { value: unknown; etag: string }>());
+const smtp = vi.hoisted(()=>vi.fn());
+vi.mock('nodemailer',()=>({default:{createTransport:()=>({sendMail:smtp,close:()=>{}})}}));
 vi.mock('./store.server', async () => {
   const actual = await vi.importActual<typeof import('./store.server')>('./store.server');
   return { ...actual, commerceStore: () => ({
@@ -22,11 +24,28 @@ function request(path: string, body?: unknown, cookie = '', ip = '192.0.2.1') {
 const signedIn = () => `tarot_account_v1=${seal({ access: 'a'.repeat(30), refresh: 'r'.repeat(30), expires: Date.now() + 3600000 }, secret)}`;
 beforeEach(() => {
   records.clear();
-  for (const [k, v] of Object.entries({ VERCEL_ENV: 'preview', TAROT_QA: 'true', TAROT_QA_AUTH_MOCK: 'false', TAROT_ACCOUNT_AUTH: 'true', TAROT_IDENTITY_SECRET: secret, TAROT_STRIPE_WEBHOOK_SECRET: 'test-hook', BLOB_READ_WRITE_TOKEN: 'test-blob', TAROT_AUTH_URL: 'https://auth.example.com', TAROT_AUTH_PUBLIC_KEY: 'public' })) vi.stubEnv(k, v);
+  smtp.mockReset();smtp.mockResolvedValue({accepted:['user@example.com'],rejected:[]});
+  for (const [k, v] of Object.entries({ VERCEL_ENV: 'preview', TAROT_QA: 'true', TAROT_QA_AUTH_MOCK: 'false', TAROT_EMAIL_MODE: 'legacy', TAROT_ACCOUNT_AUTH: 'true', TAROT_IDENTITY_SECRET: secret, TAROT_STRIPE_WEBHOOK_SECRET: 'test-hook', BLOB_READ_WRITE_TOKEN: 'test-blob', TAROT_AUTH_URL: 'https://auth.example.com', TAROT_AUTH_PUBLIC_KEY: 'public' })) vi.stubEnv(k, v);
   vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => Response.json(user)));
 });
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 describe('account-only order HTTP boundary', () => {
+  it('sends a direct Gmail code and establishes a revocable session in the requesting window',async()=>{
+    vi.stubEnv('TAROT_EMAIL_MODE','gmail');vi.stubEnv('GMAIL_SMTP_USER','sender@example.invalid');vi.stubEnv('GMAIL_SMTP_APP_PASSWORD','fake-test-app-password');
+    const cookieHeader=(r:Response)=>r.headers.getSetCookie().map(c=>c.split(';')[0]).join('; ');
+    const sent=await commerceHttp(request('auth/start',{email:user.email}));
+    expect(await sent?.clone().json()).toMatchObject({sent:true,directEmailCode:true});
+    const code=(smtp.mock.calls[0]![0].text as string).match(/kodas: ([0-9]{8})/)![1]!;
+    const pending=cookieHeader(sent!);
+    const accepted=await commerceHttp(request('auth/complete',{code},pending));
+    expect(accepted?.status).toBe(200);
+    const signedIn=cookieHeader(accepted!);
+    const a=await(await commerceHttp(request('access',undefined,signedIn)))!.json();
+    expect(a).toMatchObject({signedIn:true,remaining:3,directEmailCode:true});
+    expect(fetch).not.toHaveBeenCalled();
+    expect((await commerceHttp(request('auth/logout',{},signedIn)))?.status).toBe(200);
+    expect((await(await commerceHttp(request('access',undefined,signedIn)))!.json()).signedIn).toBe(false);
+  });
   it('completes the two-window code flow in the original window and preserves its allowance', async () => {
     vi.stubEnv('TAROT_QA_AUTH_MOCK','true');
     const cookies = (old: string, response: Response) => {
