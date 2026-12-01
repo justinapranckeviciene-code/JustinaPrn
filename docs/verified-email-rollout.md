@@ -54,8 +54,10 @@ email with certainty.
 
 ## Validation
 
-100 automated tests cover quota races, day/network/browser changes, shared-IP
+101 automated tests cover quota races, day/network/browser changes, shared-IP
 accounts, migration, issuer verification, encrypted cookies, refresh, PKCE email
 binding, cross-browser callbacks, confirmation CSRF and replay, HTTP anonymous rejection, foreign-order denial and legacy paid access,
 plus the existing payment replay and AI-budget tests. Typecheck and Vercel build
 pass. No paid AI test requests or live payments were made.
+
+Native form confirmation uses Referrer-Policy: same-origin. no-referrer forces Origin: null on native POST navigation and must not be used on this HTML form. The strict Origin and CSRF checks remain enabled. A preview-only form-origin fixture exercises this browser behavior without auth, email or AI calls.

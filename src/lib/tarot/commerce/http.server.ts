@@ -66,6 +66,14 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
     const { network, cookie, deviceToken } = browser;
     const headers = new Headers({ 'set-cookie': cookie });
     const required = authEnabled(env);
+    // Harmless preview-only browser regression fixture: no auth, mail or AI calls.
+    if (qa && url.pathname === `${BASE}/qa/form-origin`) {
+      if (request.method === 'POST') return json({ sameOrigin: request.headers.get('origin') === url.origin });
+      const policy = url.searchParams.get('before') === 'true' ? 'no-referrer' : 'same-origin';
+      return new Response('<!doctype html><html lang="lt"><meta charset="utf-8"><title>Formos patikra</title><form method="post"><button type="submit">Patikrinti formą</button></form></html>', {
+        headers: { ...noStore, 'content-type': 'text/html; charset=utf-8', 'referrer-policy': policy },
+      });
+    }
     if (required && url.pathname === `${BASE}/auth/callback` && request.method === 'GET') {
       try {
         for (const c of await finishLogin(request, env, secret, store)) headers.append('set-cookie', c);
@@ -79,11 +87,18 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
       if (request.method === 'GET') {
         try {
           headers.set('content-type', 'text/html; charset=utf-8');
+          // no-referrer turns Origin into null for native form POSTs. Keep the
+          // same-origin check and CSRF token intact while allowing this form.
+          headers.set('referrer-policy', 'same-origin');
           headers.set('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
           return new Response(loginConfirmation(request, secret), { headers });
         } catch { headers.set('location', '/?login=failed'); return new Response(null, { status: 303, headers }); }
       }
-      if (request.method !== 'POST' || request.headers.get('origin') !== url.origin || !request.headers.get('content-type')?.startsWith('application/x-www-form-urlencoded')) return json({}, 403);
+      if (request.method !== 'POST' || request.headers.get('origin') !== url.origin || !request.headers.get('content-type')?.startsWith('application/x-www-form-urlencoded')) {
+        headers.set('content-type', 'text/html; charset=utf-8');
+        headers.set('referrer-policy', 'same-origin');
+        return new Response('<!doctype html><html lang="lt"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tęsk prisijungimą · mom_justina</title><body style="background:#15121d;color:#eee;font:18px system-ui;padding:32px"><h1>Tęsk prisijungimą</h1><p>Naršyklė neperdavė formos patvirtinimo. El. pašto iš naujo įvesti nereikia.</p><p><a style="color:#dac18c" href="/api/tarot/auth/confirm">ATIDARYTI PATVIRTINIMĄ</a></p></body></html>', { status: 403, headers });
+      }
       const body = await request.text();
       if (body.length > 200) return json({}, 413);
       try {

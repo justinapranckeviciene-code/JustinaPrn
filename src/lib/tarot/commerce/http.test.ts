@@ -61,4 +61,22 @@ describe('account-only order HTTP boundary', () => {
     await commerceHttp(request('orders', { requestId: crypto.randomUUID(), input }, signedIn()));
     expect(records.get(`quota/${owner}`)).toBeDefined();
   });
+  it('renders an HTML confirmation whose referrer policy preserves native form Origin', async () => {
+    const csrf = 'a'.repeat(64);
+    const cookie = `tarot_login_confirm_v1=${seal({ session: { access: 'a'.repeat(30), refresh: 'r'.repeat(30), expires: Date.now()+3600000 }, email: user.email, csrf, expires: Date.now()+600000 }, secret)}`;
+    const page = await commerceHttp(request('auth/confirm', undefined, cookie));
+    expect(page?.headers.get('content-type')).toContain('text/html');
+    expect(page?.headers.get('referrer-policy')).toBe('same-origin');
+    expect(await page?.text()).toContain('TĘSTI Į TARO');
+    const submit = (origin: string, value: string) => new Request('https://taro.example.com/api/tarot/auth/confirm', { method: 'POST', headers: {origin, cookie, 'content-type':'application/x-www-form-urlencoded', 'x-forwarded-for':'192.0.2.1'}, body: `csrf=${value}` });
+    const blocked = await commerceHttp(submit('null',csrf));
+    expect(blocked?.status).toBe(403);
+    expect(blocked?.headers.get('content-type')).toContain('text/html');
+    expect(await blocked?.text()).toContain('ATIDARYTI PATVIRTINIMĄ');
+    expect((await commerceHttp(submit('https://foreign.example',csrf)))?.status).toBe(403);
+    const result = await commerceHttp(submit('https://taro.example.com',csrf));
+    expect(result?.status).toBe(303);
+    expect(result?.headers.get('location')).toBe('/?login=success');
+    expect(result?.headers.getSetCookie().join(';')).toContain('tarot_account_v1=');
+  });
 });
