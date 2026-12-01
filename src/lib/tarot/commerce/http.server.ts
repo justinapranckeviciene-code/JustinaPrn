@@ -6,7 +6,7 @@ import { generateGuardedReading, aiReady } from '../guarded.server';
 import { commerceStore } from './store.server';
 import { acceptPayment, allowance, carryLegacyQuota, createOrder, digest, fulfill, publicOrder, same, verifySignature, type Order } from './core.server';
 
-import { authEnabled, accountSession, startLogin, finishLogin, loginConfirmation, confirmLogin, completeLogin, loginPending, qaEmailLink, clearLogin } from './auth.server';
+import { authEnabled, accountSession, startLogin, finishLogin, loginConfirmation, confirmLogin, completeLogin, loginPending, qaEmailLink, rememberedAccount, resumeLogin, forgetRemembered, clearLogin } from './auth.server';
 
 import { qaAuthEnabled, QA_EMAIL } from './qa-auth.server';
 
@@ -118,13 +118,13 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
       } catch { headers.set('location', '/?login=failed'); }
       return new Response(null, { status: 303, headers });
     }
-    const session = required ? await accountSession(request, env, secret) : { account: null, cookies: [] };
+    const session = required ? await accountSession(request, env, secret, url.pathname === `${BASE}/auth/forget` ? undefined : store) : { account: null, cookies: [] };
     for (const c of session.cookies) headers.append('set-cookie', c);
     const account = session.account;
     const owner = required ? account?.owner : browser.owner;
     if (url.pathname === `${BASE}/access` && request.method === 'GET') {
       if (account) await carryLegacyQuota(store, account.owner, browser.owner);
-      return json({ deviceToken, authRequired: required, signedIn: Boolean(account), email: account?.masked, loginPending: required && !account && loginPending(request, secret),
+      return json({ deviceToken, authRequired: required, signedIn: Boolean(account), email: account?.masked, rememberedEmail: required && !account ? await rememberedAccount(request,secret,store) : null, loginPending: required && !account && loginPending(request, secret),
         remaining: owner ? await allowance(store, owner, required ? owner : network) : 0,
         ready: qa || aiReady(env), preview: !live, testAuth: qaAuthEnabled(env) }, 200, headers);
     }
@@ -146,6 +146,18 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
         for (const c of await completeLogin(request, env, secret, store, code)) headers.append('set-cookie', c);
         return json({ signedIn: true }, 200, headers);
       } catch { return json({ error: 'Kodas neteisingas, nebegalioja arba įvestas kitame lange. Grįžk į tą TARO langą, kuriame įvedei el. paštą. Po 5 neteisingų bandymų paprašyk naujo laiško.' }, 400, headers); }
+    }
+    if (required && url.pathname === `${BASE}/auth/resume` && request.method === 'POST') {
+      const raw=await request.text();if(raw.length>100)return json({},413);
+      z.object({}).strict().parse(JSON.parse(raw));
+      try {
+        for(const c of await resumeLogin(request,env,secret,store))headers.append('set-cookie',c);
+        return json({signedIn:true},200,headers);
+      } catch {return json({error:'Šiame įrenginyje prisijungimo atkurti nepavyko. Patvirtink el. paštą iš naujo.'},400,headers);}
+    }
+    if (required && url.pathname === `${BASE}/auth/forget` && request.method === 'POST') {
+      for(const c of await forgetRemembered(request,secret,store))headers.append('set-cookie',c);
+      return json({forgotten:true},200,headers);
     }
     if (required && url.pathname === `${BASE}/auth/logout` && request.method === 'POST') {
       for (const c of clearLogin(request)) headers.append('set-cookie', c);

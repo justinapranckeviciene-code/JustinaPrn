@@ -9,6 +9,7 @@ type Env = Record<string, string | undefined>;
 const SESSION = 'tarot_account_v1';
 const PENDING = 'tarot_login_v1';
 const STAGED = 'tarot_login_confirm_v1';
+const REMEMBER = 'tarot_remember_v1';
 const Email = z.string().trim().email().max(254);
 const Tokens = z.object({ access_token: z.string().min(20).max(8192), refresh_token: z.string().min(10).max(1024), expires_in: z.number().positive() });
 type Session = { access: string; refresh: string; expires: number };
@@ -61,7 +62,7 @@ export function verifiedAccount(raw: unknown, secret: string) {
   const email = canonicalEmail(u.email);
   return { owner: digest(secret, `verified-email:${email}`), email, masked: `${u.email.slice(0, 2)}…@${u.email.split('@')[1]}` };
 }
-export async function accountSession(req: Request, env: Env, secret: string) {
+export async function accountSession(req: Request, env: Env, secret: string, store?: Store) {
   const empty = { account: null, cookies: [] as string[] };
   const raw = cookieValue(req, SESSION);
   if (!raw) return empty;
@@ -75,7 +76,12 @@ export async function accountSession(req: Request, env: Env, secret: string) {
       cookies.push(cookie(req, SESSION, seal(session, secret), 2592000));
     }
     // Validate with the issuer on every request. Never trust a client email or decoded JWT.
-    return { account: verifiedAccount(await authRequest(env, 'user', undefined, session.access), secret), cookies };
+    const account = verifiedAccount(await authRequest(env, 'user', undefined, session.access), secret);
+    if (store) {
+      try { cookies.push(...await saveRemembered(req,secret,store,session,account)); }
+      catch { /* a temporary device-store failure must not end an otherwise valid session */ }
+    }
+    return { account, cookies };
   } catch { return { account: null, cookies: [cookie(req, SESSION, '', 0)] }; }
 }
 export async function startLogin(req: Request, env: Env, secret: string, store: Store, network: string, email: string, visitor?: string) {
@@ -179,7 +185,7 @@ export async function confirmLogin(req: Request, env: Env, secret: string, store
     if (c.used) return false; c.used = true; return true;
   });
   if (!accepted) throw new Error('Confirmation already used');
-  return [cookie(req, SESSION, seal(stage.session, secret), 2592000), cookie(req, STAGED, '', 0)];
+  return [cookie(req, SESSION, seal(stage.session, secret), 2592000), cookie(req, STAGED, '', 0), ...await saveRemembered(req,secret,store,stage.session,account)];
 }
 export async function completeLogin(req: Request, env: Env, secret: string, store: Store, code: string) {
   const p = pendingLogin(req, secret);
@@ -206,6 +212,66 @@ export async function completeLogin(req: Request, env: Env, secret: string, stor
     current.claimed = true; current.sealed = ''; current.codeHash = ''; return true;
   });
   if (!accepted) throw new Error('Code already used');
-  return [cookie(req, SESSION, seal(stage.session, secret), 2592000), cookie(req, PENDING, '', 0), cookie(req, STAGED, '', 0)];
+  return [cookie(req, SESSION, seal(stage.session, secret), 2592000), cookie(req, PENDING, '', 0), cookie(req, STAGED, '', 0), ...await saveRemembered(req,secret,store,stage.session,account)];
 }
 export const clearLogin = (req: Request) => [cookie(req, SESSION, '', 0), cookie(req, PENDING, '', 0), cookie(req, STAGED, '', 0)];
+
+type Remembered = { owner:string; masked:string; sealed:string; expires:number; revoked:boolean; lock?:string; lockedUntil?:number };
+function rememberKey(req: Request, secret: string) {
+  const token=cookieValue(req,REMEMBER);
+  return /^[a-f0-9]{64}$/.test(token) ? `remember/${digest(secret,token)}` : null;
+}
+async function saveRemembered(req: Request, secret: string, store: Store, session: Session, account: ReturnType<typeof verifiedAccount>) {
+  const key=rememberKey(req,secret), old=key ? await store.read<Remembered>(key) : null;
+  if (key && old && !old.value.revoked && old.value.expires>Date.now() && old.value.owner===account.owner) {
+    const saved=unseal<Session>(old.value.sealed,secret);
+    if(saved?.refresh!==session.refresh || saved?.access!==session.access) {
+      await change<Remembered,void>(store,key,()=>old.value,r=>{
+        if(!r.revoked && r.owner===account.owner && (r.lockedUntil??0)<=Date.now())r.sealed=seal(session,secret);
+      });
+    }
+    return [];
+  }
+  if(key && old && !old.value.revoked)await change<Remembered,void>(store,key,()=>old.value,r=>{r.revoked=true;r.sealed='';});
+  const token=randomBytes(32).toString('hex');
+  await store.write(`remember/${digest(secret,token)}`,{owner:account.owner,masked:account.masked,sealed:seal(session,secret),expires:Date.now()+2592000000,revoked:false});
+  return [cookie(req,REMEMBER,token,2592000)];
+}
+export async function rememberedAccount(req: Request, secret: string, store: Store) {
+  const key=rememberKey(req,secret);if(!key)return null;
+  const record=await store.read<Remembered>(key);
+  return record && !record.value.revoked && record.value.expires>Date.now() ? record.value.masked : null;
+}
+export async function resumeLogin(req: Request, env: Env, secret: string, store: Store) {
+  const key=rememberKey(req,secret);if(!key)throw new Error('Unrecognized device');
+  const snapshot=await store.read<Remembered>(key);if(!snapshot)throw new Error('Unrecognized device');
+  const lock=randomBytes(16).toString('hex');
+  const record=await change<Remembered,Remembered|null>(store,key,()=>snapshot.value,r=>{
+    if(r.revoked || r.expires<=Date.now() || (r.lockedUntil??0)>Date.now())return null;
+    r.lock=lock;r.lockedUntil=Date.now()+45000;return {...r};
+  });
+  if(!record)throw new Error('Device unavailable');
+  try {
+    const session=unseal<Session>(record.sealed,secret);
+    if(!session || typeof session.access!=='string' || typeof session.refresh!=='string')throw new Error('Invalid device');
+    if(session.expires<=Date.now()+30000){
+      const t=Tokens.parse(await authRequest(env,'token?grant_type=refresh_token',{refresh_token:session.refresh}));
+      session.access=t.access_token;session.refresh=t.refresh_token;session.expires=Date.now()+t.expires_in*1000;
+    }
+    const account=verifiedAccount(await authRequest(env,'user',undefined,session.access),secret);
+    if(account.owner!==record.owner)throw new Error('Account mismatch');
+    await change<Remembered,void>(store,key,()=>record,r=>{
+      if(r.revoked || r.lock!==lock || r.expires<=Date.now())throw new Error('Device revoked');
+      r.sealed=seal(session,secret);r.lockedUntil=0;r.lock='';
+    });
+    return [cookie(req,SESSION,seal(session,secret),2592000)];
+  } catch(e) {
+    try { await change<Remembered,void>(store,key,()=>record,r=>{if(r.lock===lock){r.lockedUntil=0;r.lock='';}}); } catch { /* retry after lock expiry */ }
+    throw e;
+  }
+}
+export async function forgetRemembered(req: Request, secret: string, store: Store) {
+  const key=rememberKey(req,secret),record=key ? await store.read<Remembered>(key) : null;
+  if(key && record)await change<Remembered,void>(store,key,()=>record.value,r=>{r.revoked=true;r.sealed='';r.lock='';r.lockedUntil=0;});
+  return [...clearLogin(req),cookie(req,REMEMBER,'',0)];
+}
