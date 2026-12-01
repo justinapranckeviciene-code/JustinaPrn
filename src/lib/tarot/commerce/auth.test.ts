@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { loginDeliveryFailure, LoginDeliveryError, authRequest, accountSession, canonicalEmail, startLogin, finishLogin, confirmLogin, completeLogin, loginPending, loginConfirmation, seal, unseal, verifiedAccount } from './auth.server';
+import { loginDeliveryFailure, LoginDeliveryError, authRequest, accountSession, canonicalEmail, startLogin, finishLogin, confirmLogin, completeLogin, loginPending, loginRequestedAt, loginConfirmation, seal, unseal, verifiedAccount } from './auth.server';
 import { qaAuthEnabled } from './qa-auth.server';
 import { digest } from './core.server';
 import type { Store } from './store.server';
@@ -87,6 +87,8 @@ describe('verified email authentication', () => {
     const code = html.match(/readonly value="([0-9]{8})"/)![1]!;
     expect(html).toContain('Instagram');
     expect(loginPending(original,secret)).toBe(true);
+    expect(loginRequestedAt(original,secret)).toBeGreaterThan(Date.now()-10000);
+    expect(loginRequestedAt(confirmation,secret)).toBeNull();
     expect((await accountSession(original,env,secret)).account).toBeNull();
     expect((await accountSession(confirmation,env,secret)).account).toBeNull();
     expect(cookies.join(';')).not.toContain('tarot_login_v1=');
