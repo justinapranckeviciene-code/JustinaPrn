@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createOrder, allowance, carryLegacyQuota, acceptPayment, fulfill, digest, verifySignature, PAYMENT_LINK_ID, type Order } from './core.server';
+import { createOrder, allowance, carryLegacyQuota, grantOwnerOrder, acceptPayment, fulfill, digest, verifySignature, PAYMENT_LINK_ID, type Order } from './core.server';
 import type { Store } from './store.server';
 import { usageChargeMicroEur, chargeMicroEur } from '../wallet-core';
 
@@ -152,5 +152,32 @@ describe('verified email lifetime allowance', () => {
     await carryLegacyQuota(store, account, id(701));
     expect(await allowance(store, account, account)).toBe(0);
     expect((await createOrder(store, account, network, id(702), input, Date.now(), true)).state).toBe('payment');
+  });
+});
+
+describe('server-granted owner readings',()=>{
+  it('keeps historical free usage and permits owner readings beyond the public request allowance',async()=>{
+    const store=memory();await paymentOrder(store);
+    for(let n=10;n<35;n++){
+      const o=await createOrder(store,owner,network,id(n),input,Date.now(),true,true);
+      expect(o).toMatchObject({state:'ready',ownerAccess:true,free:false});
+    }
+    expect(await allowance(store,owner,owner)).toBe(0);
+  });
+  it('upgrades only an existing unpaid order belonging to the owner and caches its result once',async()=>{
+    const store=memory(),o=await paymentOrder(store);
+    await expect(grantOwnerOrder(store,o.id,digest('test','other'))).rejects.toThrow('Request mismatch');
+    expect((await grantOwnerOrder(store,o.id,owner)).ownerAccess).toBe(true);
+    const generate=vi.fn().mockResolvedValue(success);
+    await fulfill(store,o.id,generate);await fulfill(store,o.id,generate);
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect((await store.read<Order>(`order/${o.id}`))!.value).toMatchObject({state:'done',ownerAccess:true});
+    expect(await allowance(store,owner,owner)).toBe(0);
+  });
+  it('keeps ordinary accounts paid after three free questions',async()=>{
+    const store=memory();
+    for(let n=0;n<3;n++)await createOrder(store,owner,network,id(n),input,Date.now(),true,false);
+    const o=await createOrder(store,owner,network,id(3),input,Date.now(),true,false);
+    expect(o.state).toBe('payment');expect(o.ownerAccess).not.toBe(true);
   });
 });

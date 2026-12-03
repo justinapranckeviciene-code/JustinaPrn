@@ -4,9 +4,9 @@ import { z } from 'zod';
 import { InputSchema } from '../contracts';
 import { generateGuardedReading, aiReady } from '../guarded.server';
 import { commerceStore } from './store.server';
-import { acceptPayment, allowance, carryLegacyQuota, createOrder, digest, fulfill, publicOrder, same, verifySignature, type Order } from './core.server';
+import { acceptPayment, allowance, carryLegacyQuota, createOrder, digest, fulfill, grantOwnerOrder, publicOrder, same, verifySignature, type Order } from './core.server';
 
-import { loginDeliveryFailure, authEnabled, accountSession, startLogin, finishLogin, loginConfirmation, confirmLogin, completeLogin, loginPending, loginRequestedAt, qaEmailLink, rememberedAccount, resumeLogin, forgetRemembered, clearLogin } from './auth.server';
+import { hasOwnerAccess, loginDeliveryFailure, authEnabled, accountSession, startLogin, finishLogin, loginConfirmation, confirmLogin, completeLogin, loginPending, loginRequestedAt, qaEmailLink, rememberedAccount, resumeLogin, forgetRemembered, clearLogin } from './auth.server';
 
 import { qaAuthEnabled, QA_EMAIL } from './qa-auth.server';
 
@@ -121,10 +121,11 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
     const session = required ? await accountSession(request, env, secret, url.pathname === `${BASE}/auth/forget` ? undefined : store) : { account: null, cookies: [] };
     for (const c of session.cookies) headers.append('set-cookie', c);
     const account = session.account;
+    const ownerAccess=required && hasOwnerAccess(account,env);
     const owner = required ? account?.owner : browser.owner;
     if (url.pathname === `${BASE}/access` && request.method === 'GET') {
       if (account) await carryLegacyQuota(store, account.owner, browser.owner);
-      return json({ deviceToken, authRequired: required, signedIn: Boolean(account), email: account?.masked, rememberedEmail: required && !account ? await rememberedAccount(request,secret,store) : null, loginPending: required && !account && loginPending(request, secret), loginRequestedAt: required && !account ? loginRequestedAt(request,secret) : null,
+      return json({ deviceToken, authRequired: required, signedIn: Boolean(account), ownerAccess, email: account?.masked, rememberedEmail: required && !account ? await rememberedAccount(request,secret,store) : null, loginPending: required && !account && loginPending(request, secret), loginRequestedAt: required && !account ? loginRequestedAt(request,secret) : null,
         remaining: owner ? await allowance(store, owner, required ? owner : network) : 0,
         ready: qa || aiReady(env), preview: !live, testAuth: qaAuthEnabled(env) }, 200, headers);
     }
@@ -176,15 +177,18 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
       if (raw.length > 5000) return json({}, 413);
       const { requestId, input } = z.object({ requestId: z.string().uuid(), input: InputSchema }).strict().parse(JSON.parse(raw));
       const id = digest(secret, `order:${owner}:${requestId}`);
-      const order = await createOrder(store, owner, network, id, input, Date.now(), required);
+      const order = await createOrder(store, owner, network, id, input, Date.now(), required, ownerAccess);
       if (order.state === 'ready') await fulfill(store, id, generate);
       return json(view((await store.read<Order>(`order/${id}`))!.value), 200, headers);
     }
     const match = url.pathname.match(/^\/api\/tarot\/orders\/([a-f0-9]{64})(\/retry)?$/);
     if (match) {
       const id = match[1]!;
-      const order = await store.read<Order>(`order/${id}`);
+      let order = await store.read<Order>(`order/${id}`);
       if (!order || (!owner || order.value.owner !== owner) && order.value.owner !== browser.owner) return json({ error: 'Klausimas nerastas šioje naršyklėje.' }, 404, headers);
+      if(ownerAccess && order.value.owner===account!.owner && order.value.state==='payment'){
+        await grantOwnerOrder(store,id,account!.owner);order=(await store.read<Order>(`order/${id}`))!;
+      }
       if (order.value.state === 'ready' || (order.value.state === 'running' && Date.now() - (order.value.started ?? order.value.created) > 240_000)) await fulfill(store, id, generate, true);
       if (match[2]) {
         if (request.method !== 'POST') return json({}, 405);

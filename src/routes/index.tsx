@@ -34,7 +34,7 @@ type OrderView = {
   state: string; free: boolean; paid: boolean; retryable: boolean;
   paymentUrl: string | null; result?: InterpretResult;
 };
-type Access = { remaining: number; ready: boolean; preview: boolean; authRequired?: boolean; signedIn?: boolean; email?: string; loginPending?: boolean; loginRequestedAt?: number | null; testAuth?: boolean; rememberedEmail?: string | null };
+type Access = { ownerAccess?:boolean; remaining: number; ready: boolean; preview: boolean; authRequired?: boolean; signedIn?: boolean; email?: string; loginPending?: boolean; loginRequestedAt?: number | null; testAuth?: boolean; rememberedEmail?: string | null };
 type AiState =
   | { status: "idle" }
   | { status: "loading" }
@@ -225,7 +225,7 @@ function Index() {
           <p className="mt-1 text-muted-foreground">Atidaryk naujausią laišką ir grįžk į pradinį TARO langą.</p>
         </aside>}
         <p className="mt-5 text-center text-sm text-gold">Pirmi 3 klausimai nemokami. Kiekvienas kitas – 4,99 €.</p>
-        {access && (!access.authRequired || access.signedIn) && <p className="mt-2 text-center text-sm text-muted-foreground">Liko nemokamų klausimų: {access.remaining} iš 3.</p>}
+        {access && (!access.authRequired || access.signedIn) && <p className="mt-2 text-center text-sm text-muted-foreground">{access.ownerAccess ? 'Savininkės prieiga · be apmokėjimo' : `Liko nemokamų klausimų: ${access.remaining} iš 3.`}</p>}
         {access?.preview && <p className="mt-3 text-center text-sm text-gold">BANDOMOJI VERSIJA. {access.testAuth ? 'Laiškai imituojami. ' : ''}AI užklausos ir tikri mokėjimai nevykdomi.</p>}
         {access?.authRequired && (
           <section className="mt-5 rounded-xl border border-gold/30 bg-card/60 p-4 text-sm" aria-label="El. pašto patvirtinimas">
@@ -337,7 +337,7 @@ function Index() {
                 onClick={runInterpretation}
                 disabled={!aiReady || Boolean(access?.authRequired && !access.signedIn)}
               >
-                {access?.authRequired && !access.signedIn ? "PIRMIAUSIA PATVIRTINK EL. PAŠTĄ" : aiReady ? (access?.remaining ? "GAUTI NEMOKAMĄ INTERPRETACIJĄ" : "TĘSTI · 4,99 €") : "AI INTERPRETACIJOS RUOŠIAMOS"}
+                {access?.authRequired && !access.signedIn ? "PIRMIAUSIA PATVIRTINK EL. PAŠTĄ" : aiReady ? (access?.ownerAccess ? "GAUTI INTERPRETACIJĄ" : access?.remaining ? "GAUTI NEMOKAMĄ INTERPRETACIJĄ" : "TĘSTI · 4,99 €") : "AI INTERPRETACIJOS RUOŠIAMOS"}
               </Button>
             )}
             {order?.state === 'payment' && (

@@ -22,7 +22,7 @@ function request(path: string, body?: unknown, cookie = '', ip = '192.0.2.1') {
 const signedIn = () => `tarot_account_v1=${seal({ access: 'a'.repeat(30), refresh: 'r'.repeat(30), expires: Date.now() + 3600000 }, secret)}`;
 beforeEach(() => {
   records.clear();
-  for (const [k, v] of Object.entries({ VERCEL_ENV: 'preview', TAROT_QA: 'true', TAROT_QA_AUTH_MOCK: 'false', TAROT_ACCOUNT_AUTH: 'true', TAROT_IDENTITY_SECRET: secret, TAROT_STRIPE_WEBHOOK_SECRET: 'test-hook', BLOB_READ_WRITE_TOKEN: 'test-blob', TAROT_AUTH_URL: 'https://auth.example.com', TAROT_AUTH_PUBLIC_KEY: 'public' })) vi.stubEnv(k, v);
+  for (const [k, v] of Object.entries({ VERCEL_ENV: 'preview', TAROT_QA: 'true', TAROT_QA_AUTH_MOCK: 'false', TAROT_ACCOUNT_AUTH: 'true', TAROT_OWNER_EMAIL: '', TAROT_IDENTITY_SECRET: secret, TAROT_STRIPE_WEBHOOK_SECRET: 'test-hook', BLOB_READ_WRITE_TOKEN: 'test-blob', TAROT_AUTH_URL: 'https://auth.example.com', TAROT_AUTH_PUBLIC_KEY: 'public' })) vi.stubEnv(k, v);
   vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => Response.json(user)));
 });
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
@@ -134,5 +134,38 @@ describe('account-only order HTTP boundary', () => {
     expect(result?.status).toBe(303);
     expect(result?.headers.get('location')).toBe('/?login=success');
     expect(result?.headers.getSetCookie().join(';')).toContain('tarot_account_v1=');
+  });
+});
+
+describe('verified owner HTTP authorization',()=>{
+  it('allows only the issuer-verified configured email and keeps spent credits unchanged',async()=>{
+    const account=verifiedAccount(user,secret);
+    records.set(`quota/${account.owner}`,{value:{free:['one','two','three'],recent:[]},etag:'1'});
+    vi.stubEnv('TAROT_OWNER_EMAIL',user.email);
+    const access=await(await commerceHttp(request('access',undefined,signedIn())))!.json();
+    expect(access).toMatchObject({signedIn:true,ownerAccess:true,remaining:0});
+    for(let n=0;n<5;n++){
+      const o=await(await commerceHttp(request('orders',{requestId:crypto.randomUUID(),input},signedIn())))!.json();
+      expect(o).toMatchObject({state:'done',ownerAccess:true,paid:false,paymentUrl:null});
+    }
+    expect(records.get(`quota/${account.owner}`)!.value).toMatchObject({free:['one','two','three']});
+  });
+  it('does not trust an email, claimed owner flag, or another verified account',async()=>{
+    vi.stubEnv('TAROT_OWNER_EMAIL','owner@example.com');
+    expect((await(await commerceHttp(request('access',undefined,signedIn())))!.json()).ownerAccess).toBe(false);
+    expect((await(await commerceHttp(request('access')))!.json()).ownerAccess).toBe(false);
+    expect((await commerceHttp(request('orders',{requestId:crypto.randomUUID(),input,email:'owner@example.com',ownerAccess:true})))?.status).toBe(401);
+    expect((await commerceHttp(request('orders',{requestId:crypto.randomUUID(),input,ownerAccess:true},signedIn())))?.status).toBe(400);
+    for(let n=0;n<4;n++){
+      const o=await(await commerceHttp(request('orders',{requestId:crypto.randomUUID(),input},signedIn())))!.json();
+      expect(o.state).toBe(n<3?'done':'payment');expect(o.ownerAccess).toBe(false);
+    }
+  });
+  it('unblocks the owner saved payment screen without charging or changing foreign orders',async()=>{
+    const account=verifiedAccount(user,secret),id=digest(secret,'saved-owner-order');
+    records.set(`order/${id}`,{value:{id,owner:account.owner,input,created:Date.now(),state:'payment',attempt:0},etag:'1'});
+    vi.stubEnv('TAROT_OWNER_EMAIL',user.email);
+    const o=await(await commerceHttp(request(`orders/${id}`,undefined,signedIn())))!.json();
+    expect(o).toMatchObject({state:'done',ownerAccess:true,paid:false,paymentUrl:null});
   });
 });
