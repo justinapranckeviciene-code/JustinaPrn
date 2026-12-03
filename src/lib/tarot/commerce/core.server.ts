@@ -9,7 +9,7 @@ export type Input = z.infer<typeof InputSchema>;
 export type Order = {
   id: string; owner: string; input: Input; created: number;
   state: 'created' | 'payment' | 'ready' | 'running' | 'done' | 'error';
-  free?: boolean; session?: string; attempt: number; started?: number;
+  free?: boolean; ownerAccess?: boolean; session?: string; attempt: number; started?: number;
   result?: InterpretResult;
 };
 type Quota = { free: string[]; recent: number[] };
@@ -46,30 +46,42 @@ export async function carryLegacyQuota(store: Store, account: string, visitor: s
     }
   });
 }
-export async function createOrder(store: Store, owner: string, network: string, id: string, input: Input, now = Date.now(), account = false) {
+// Called only after the HTTP layer validates the configured owner's email with the issuer.
+export async function grantOwnerOrder(store: Store, id: string, owner: string) {
+  const old=await store.read<Order>(`order/${id}`);
+  if(!old || old.value.owner!==owner)throw new Error('Request mismatch');
+  return change<Order,Order>(store,`order/${id}`,()=>old.value,order=>{
+    if(order.owner!==owner)throw new Error('Request mismatch');
+    if(order.state==='payment' && !order.session){order.ownerAccess=true;order.state='ready';}
+    return {...order};
+  });
+}
+export async function createOrder(store: Store, owner: string, network: string, id: string, input: Input, now = Date.now(), account = false, ownerAccess = false) {
   const existing = await store.read<Order>(`order/${id}`);
   if (existing) {
     if (existing.value.owner !== owner || JSON.stringify(existing.value.input) !== JSON.stringify(input)) throw new Error('Request mismatch');
+    if(ownerAccess && existing.value.state==='payment')return grantOwnerOrder(store,id,owner);
     if (existing.value.state !== 'created') return existing.value;
-    const free = (account || await reserveFree(store, network, id)) && await reserveFree(store, owner, id);
+    const complimentary=ownerAccess || Boolean(existing.value.ownerAccess);
+    const free = !complimentary && (account || await reserveFree(store, network, id)) && await reserveFree(store, owner, id);
     return change<Order, Order>(store, `order/${id}`, () => existing.value, order => {
-      if (order.state === 'created') { order.free = free; order.state = free ? 'ready' : 'payment'; }
+      if (order.state === 'created') { order.free = free;order.ownerAccess=complimentary; order.state = complimentary || free ? 'ready' : 'payment'; }
       return { ...order };
     });
   }
-  const limited = await change<Quota, boolean>(store, `rate/${network}`, () => ({ free: [], recent: [] }), q => {
+  const limited = !ownerAccess && await change<Quota, boolean>(store, `rate/${network}`, () => ({ free: [], recent: [] }), q => {
     q.recent = q.recent.filter(t => t > now - 3600_000);
     if (q.recent.length >= 20) return true;
     q.recent.push(now); return false;
   });
   if (limited) throw new Error('Per daug bandymų. Pabandyk po valandos.');
-  const initial: Order = { id, owner, input, created: now, state: 'created', attempt: 0 };
+  const initial: Order = { id, owner, input, created: now, state: 'created', attempt: 0, ...(ownerAccess ? {ownerAccess:true} : {}) };
   // One contender creates the immutable question before quota allocation.
   try { await store.write(`order/${id}`, initial); }
-  catch (e) { if (!store.conflict(e)) throw e; return createOrder(store, owner, network, id, input, now, account); }
-  const free = (account || await reserveFree(store, network, id)) && await reserveFree(store, owner, id);
+  catch (e) { if (!store.conflict(e)) throw e; return createOrder(store, owner, network, id, input, now, account, ownerAccess); }
+  const free = !ownerAccess && (account || await reserveFree(store, network, id)) && await reserveFree(store, owner, id);
   return change<Order, Order>(store, `order/${id}`, () => initial, order => {
-    if (order.state === 'created') { order.free = free; order.state = free ? 'ready' : 'payment'; }
+    if (order.state === 'created') { order.free = free; order.state = order.ownerAccess || free ? 'ready' : 'payment'; }
     return { ...order };
   });
 }
@@ -89,7 +101,7 @@ export async function acceptPayment(store: Store, event: unknown, live: boolean)
   const id = s.client_reference_id!;
   const snapshot = await store.read<Order>(`order/${id}`);
   // Other products and direct payments without a saved TARO question never grant access.
-  if (!snapshot || snapshot.value.free) return null;
+  if (!snapshot || snapshot.value.free || snapshot.value.ownerAccess) return null;
   const paymentKey = `payment/${digest('tarot-session-id', s.id)}`;
   const claimed = await change<{ order: string }, boolean>(store, paymentKey, () => ({ order: id }), p => p.order === id);
   if (!claimed) return null;
@@ -109,7 +121,7 @@ export async function fulfill(store: Store, id: string, generate: (input: Input,
       order.result = { ok: false, error: 'Atsakymas nutrūko. Klausimas ir mokėjimas išsaugoti.', retryable: true };
     }
     if (order.state !== 'ready' && !(retry && order.state === 'error' && order.attempt < 3)) return false;
-    if (!order.free && !order.session) return false;
+    if (!order.free && !order.ownerAccess && !order.session) return false;
     order.state = 'running'; order.started = Date.now(); order.attempt++; return true;
   });
   if (!execute) return;
@@ -121,7 +133,7 @@ export async function fulfill(store: Store, id: string, generate: (input: Input,
   });
 }
 export function publicOrder(order: Order) {
-  return { id: order.id, input: order.input, state: order.state, free: Boolean(order.free),
+  return { id: order.id, input: order.input, state: order.state, free: Boolean(order.free), ownerAccess:Boolean(order.ownerAccess),
     paid: Boolean(order.session), result: order.result,
     retryable: order.state === 'error' && order.attempt < 3,
     paymentUrl: order.state === 'payment' ? `${PAYMENT_LINK_URL}?client_reference_id=${order.id}` : null };

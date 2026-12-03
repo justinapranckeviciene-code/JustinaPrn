@@ -80,6 +80,10 @@ export function verifiedAccount(raw: unknown, secret: string) {
   const email = canonicalEmail(u.email);
   return { owner: digest(secret, `verified-email:${email}`), email, masked: `${u.email.slice(0, 2)}…@${u.email.split('@')[1]}` };
 }
+export function hasOwnerAccess(account: {email:string}|null, env: Env) {
+  if(!account || !env['TAROT_OWNER_EMAIL'])return false;
+  try {return account.email===canonicalEmail(env['TAROT_OWNER_EMAIL']);} catch {return false;}
+}
 export async function accountSession(req: Request, env: Env, secret: string, store?: Store) {
   const empty = { account: null, cookies: [] as string[] };
   const raw = cookieValue(req, SESSION);
