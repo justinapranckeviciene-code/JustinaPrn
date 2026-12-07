@@ -6,6 +6,12 @@ class AppTests(unittest.TestCase):
         r=self.client.get("/")
         self.assertEqual(r.status_code,200)
         self.assertIn("29,99".encode(),r.data)
+    def test_numeric_birth_inputs(self):
+        page=self.client.get("/").get_data(as_text=True)
+        self.assertEqual(page.count('name="date" inputmode="numeric"'),2)
+        self.assertEqual(page.count('name="time" inputmode="numeric"'),2)
+        self.assertNotIn('type="date"',page)
+        self.assertNotIn('type="time"',page)
     def test_checkout_closed(self):
         self.assertEqual(self.client.post("/api/checkout").status_code,503)
     def test_health(self):
