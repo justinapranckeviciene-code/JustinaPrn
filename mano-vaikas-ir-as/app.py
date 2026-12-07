@@ -67,4 +67,6 @@ def checkout():
     return jsonify(error="Prekyba dar neaktyvi. Mokėjimų ir duomenų apsaugos auditas nebaigtas."),503
 @app.get("/health")
 def health(): return jsonify(status="preview",sales_enabled=False)
+from commerce import init_commerce
+init_commerce(app, calculate)
 if __name__=="__main__": app.run(host="127.0.0.1",port=8080,debug=False)

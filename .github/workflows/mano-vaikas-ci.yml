@@ -1,0 +1,23 @@
+name: Mano vaikas ir aš — isolated staging tests
+on:
+  push:
+    branches: [mano-vaikas-ir-as]
+    paths:
+      - 'mano-vaikas-ir-as/**'
+      - '.github/workflows/mano-vaikas-ci.yml'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mano-vaikas-ir-as
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: python -m compileall -q .
+      - run: python -m unittest discover -s tests

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.env
+.venv/
+private-staging.sqlite3*
+ephe/
