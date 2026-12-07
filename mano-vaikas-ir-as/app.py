@@ -26,7 +26,36 @@ def bad(e): return jsonify(error=str(e)),400
 @app.errorhandler(BadSignature)
 def invalid(e): return jsonify(error="Dar kartą pasirink gimimo miestą."),400
 @app.route("/")
-def index(): return render_template("index.html",questions=QUESTIONS,sections=SECTIONS)
+def index(): return render_index()
+def render_index(values=None, error="", choice_field="", choices=None, status=200):
+    return render_template("index.html",questions=QUESTIONS,sections=SECTIONS,values=values or {},error=error,choice_field=choice_field,choices=choices or []),status
+def form_person(who):
+    raw={k:request.form.get(who+"_"+k,"").strip() for k in ("name","date","time","country","city","place_id","gender")}
+    d=raw["date"].replace("-","")
+    if len(d)==8 and d.isdigit(): raw["date"]=d[:4]+"-"+d[4:6]+"-"+d[6:]
+    t=raw["time"].replace(":","")
+    if len(t)==4 and t.isdigit(): raw["time"]=t[:2]+":"+t[2:]
+    if request.form.get(who+"_unknown"): raw["time"]=""
+    elif not raw["time"]: raise ValueError("Įrašyk gimimo laiką arba pažymėk, kad jo nežinai.")
+    return raw
+@app.post("/analysis")
+def analysis_page():
+    # Server-rendered demo: works without JavaScript, no payment or persistent storage.
+    values=request.form.to_dict(flat=True)
+    values["issues"]=request.form.getlist("issues")
+    try:
+        if not request.form.get("authority"): raise ValueError("Patvirtink, kad turi teisę pateikti duomenis.")
+        data={"mother":form_person("mother"),"child":form_person("child"),"issues":values["issues"],"situation":request.form.get("situation","")[:1500]}
+        m,c,a,mc,cc,s=calculate(data)
+        report=make_sample(m,c,a,mc,cc,s,data)
+        return render_template("analysis.html",report=report,notes=mc["notes"]+cc["notes"])
+    except PlaceChoice as e:
+        return render_index(values,"Patikslink gimimo miestą ir spausk mygtuką dar kartą.",e.who,e.choices,409)
+    except ValueError as e:
+        return render_index(values,str(e),status=400)
+    except Exception:
+        # Never log birth data or exception text from user input.
+        return render_index(values,"Nepavyko apskaičiuoti analizės. Patikrink gimimo duomenis ir pabandyk dar kartą.",status=503)
 def lookup_places(q,cc):
     q=q.strip()[:80]; cc=country_code(cc)
     if len(q)<2 or not re.fullmatch("[A-Z]{2}",cc): return []
