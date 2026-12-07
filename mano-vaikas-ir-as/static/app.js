@@ -8,7 +8,7 @@ for(const field of form.querySelectorAll('fieldset')){
  for(const n of ['city','country'])get(n).addEventListener('input',()=>{get('place_id').replaceChildren(new Option('Pasirink miestą',''));get('place_id').required=false;get('place_id').closest('label').hidden=true;});
 }
 form.addEventListener('submit',async e=>{
- e.preventDefault();const button=form.querySelector('button[type=submit]');button.disabled=true;status.textContent='Skaičiuojama jūsų ryšio įžvalga…';
+ e.preventDefault();const button=e.submitter||form.querySelector('button[type=submit]');const isSample=button.id==='sample-button';button.disabled=true;status.textContent='Skaičiuojama jūsų ryšio įžvalga…';
  try{
  let data={};for(const f of form.querySelectorAll('fieldset')){
  const g=n=>f.querySelector('[name="'+n+'"]')?.value||'';
@@ -17,7 +17,13 @@ form.addEventListener('submit',async e=>{
  data[f.dataset.person]={name:g('name'),date:g('date'),time:f.querySelector('[name=unknown]').checked?'':g('time'),city:g('city'),country:g('country'),place_id:g('place_id'),gender:g('gender')};
  }
  data.issues=[...form.querySelectorAll('[name=issues]:checked')].map(x=>x.value);data.situation=form.elements.situation.value;
- const r=await json('/api/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+ if(isSample){data.synthetic_data_confirmed=true;}
+ const r=await json(isSample?'/api/sample':'/api/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+ if(isSample){
+ const out=document.querySelector('#sample-sections');out.replaceChildren();document.querySelector('#sample-heading').textContent=r.title;
+ for(const sec of r.sections){const article=document.createElement('article');article.className='chapter sample-chapter';const h=document.createElement('h3');h.textContent=sec.index+'. '+sec.title;article.append(h);for(const line of sec.text.split('\n').filter(Boolean)){const p=document.createElement('p');p.textContent=line;article.append(p)}if(sec.index===8){for(const d of r.dialogues){const block=document.createElement('div');block.className='example';for(const [k,label] of [['situation','Situacija'],['avoid','Venk'],['say','Pabandyk'],['why','Kodėl']]){const p=document.createElement('p');p.textContent=label+': '+d[k];block.append(p)}article.append(block)}}out.append(article)}
+ document.querySelector('#sample-result').hidden=false;document.querySelector('#sample-result').scrollIntoView();status.textContent='';return;
+ }
  document.querySelector('#age').textContent=r.age.years===0?'Vaiko amžius – '+r.age.months+' mėn.':'Vaiko amžius – '+r.age.years+' m.';
  for(const k of ['intro','strength','difference','stage','tip','basis'])document.querySelector('#'+k).textContent=r[k]||'';
  document.querySelector('#notes').textContent=r.notes.join(' ');document.querySelector('#result').hidden=false;document.querySelector('#result').scrollIntoView();status.textContent='';

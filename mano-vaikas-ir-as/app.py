@@ -6,6 +6,8 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature
 from astro import age, chart, synastry
 from content import QUESTIONS, SECTIONS, PROMPT
 from preview_text import make_preview
+from country import country_code,country_name
+from sample_report import make_sample
 
 app=Flask(__name__)
 app.secret_key=os.environ.get("SESSION_SECRET") or secrets.token_hex(32)
@@ -26,7 +28,7 @@ def invalid(e): return jsonify(error="Dar kartą pasirink gimimo miestą."),400
 @app.route("/")
 def index(): return render_template("index.html",questions=QUESTIONS,sections=SECTIONS)
 def lookup_places(q,cc):
-    q=q.strip()[:80]; cc=cc.strip().upper()
+    q=q.strip()[:80]; cc=country_code(cc)
     if len(q)<2 or not re.fullmatch("[A-Z]{2}",cc): return []
     local=[dict(name=n,country=c,latitude=lat,longitude=lon,timezone="Europe/Vilnius") for n,c,lat,lon in CITIES if c==cc and q.casefold() in n.casefold()]
     if not local:
@@ -37,7 +39,7 @@ def lookup_places(q,cc):
             local=[dict(name=x["name"],country=x["country_code"],latitude=x["latitude"],longitude=x["longitude"],timezone=x["timezone"],region=x.get("admin1","")) for x in data.get("results",[]) if x.get("country_code")==cc and x.get("timezone")]
         except Exception: raise ValueError("Miestų paieška laikinai neprieinama. Pabandyk dar kartą.")
     return local
-def place_label(x): return ", ".join(filter(None,[x["name"],x.get("region"),x["country"]]))
+def place_label(x): return ", ".join(filter(None,[x["name"],x.get("region"),country_name(x["country"])]))
 def place_key(x): return hashlib.sha256(json.dumps(x,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:24]
 @app.get("/api/places")
 def places():
@@ -83,6 +85,13 @@ def preview():
     data=request.get_json(); m,c,a,mc,cc,s=calculate(data)
     result=make_preview(m,c,a,mc,cc,s,data)
     return jsonify(age=a,notes=mc["notes"]+cc["notes"],paid=False,**result)
+@app.post("/api/sample")
+def sample():
+    data=request.get_json()
+    if not data.get("synthetic_data_confirmed"): return jsonify(error="Pavyzdžiui naudok išgalvotus duomenis."),400
+    m,c,a,mc,cc,s=calculate(data)
+    result=make_sample(m,c,a,mc,cc,s,data)
+    return jsonify(**result)
 @app.post("/api/checkout")
 def checkout():
     # Fail closed: production sale remains disabled until independent audit.

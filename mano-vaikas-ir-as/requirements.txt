@@ -4,3 +4,4 @@ stripe>=11,<15
 openai>=1.68,<3
 reportlab>=4.2,<5
 gunicorn>=23,<24
+Babel>=2.16,<3

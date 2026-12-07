@@ -39,12 +39,10 @@ def order_access(oid):
     return row
 def validate_report(r):
     if not isinstance(r,dict): raise ValueError("Invalid report object")
-    if len(r.get("sections",[]))!=18 or [x.get("index") for x in r["sections"]]!=list(range(1,19)): raise ValueError("Invalid sections")
+    if len(r.get("sections",[]))!=15 or [x.get("index") for x in r["sections"]]!=list(range(1,16)): raise ValueError("Invalid sections")
     if not all(isinstance(x.get("text"),str) and len(x["text"].strip())>=40 for x in r["sections"]): raise ValueError("Empty section")
     if len(r.get("dialogues",[]))!=10 or not all(all(isinstance(x.get(k),str) and x[k].strip() for k in ("situation","avoid","say","why")) for x in r["dialogues"]): raise ValueError("Invalid dialogues")
-    if len(r.get("rules",[]))!=10 or not all(isinstance(x,str) and x.strip() for x in r["rules"]): raise ValueError("Invalid rules")
-    if not isinstance(r.get("letter"),str) or len(r["letter"].strip())<80: raise ValueError("Invalid letter")
-    return r
+    return {"sections":r["sections"],"dialogues":r["dialogues"]}
 def generate(payload):
     # Explicit opt-in; no paid AI calls are made automatically in staging.
     if os.getenv("ALLOW_STAGING_AI")!="1": raise RuntimeError("AI generation disabled")
@@ -60,7 +58,7 @@ def generate(payload):
         usage["estimated_usd"]=(usage.get("prompt_tokens",0)*float(os.environ["AI_INPUT_USD_PER_M"])+usage.get("completion_tokens",0)*float(os.environ["AI_OUTPUT_USD_PER_M"]))/1e6
     return report,usage
 def names(text,p): return text.replace("[MAMA]",p["mother_name"]).replace("[VAIKAS]",p["child_name"])
-def pdf_bytes(payload,report,memo=False):
+def pdf_bytes(payload,report):
     font=os.getenv("PDF_FONT_PATH","/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
     if not os.path.isfile(font): raise RuntimeError("Configure a Lithuanian Unicode PDF font")
     pdfmetrics.registerFont(TTFont("LT",font))
@@ -71,17 +69,12 @@ def pdf_bytes(payload,report,memo=False):
     def para(s,style=body): return Paragraph(html.escape(names(s,payload)).replace("\n","<br/>"),style)
     out=io.BytesIO()
     story=[para("MANO VAIKAS IR AŠ",title),para(payload["mother_name"]+" ir "+payload["child_name"]),para("Analizės data: "+payload["date"]+" · Amžius: "+str(payload["age"]["years"])+" m., "+str(payload["age"]["months"]%12)+" mėn."),para("BANDOMOJI ANALIZĖ · mom_justina")]
-    if memo:
-        story.append(para("Dešimt auksinių taisyklių",heading))
-        story += [para(str(i)+". "+x) for i,x in enumerate(report["rules"],1)]
-    else:
-        for i,s in enumerate(report["sections"],1):
-            story.extend([para(str(i)+". "+SECTIONS[i-1][0],heading),para(s["text"])])
-            if i==8:
-                for n,d in enumerate(report["dialogues"],1):
-                    story.extend([para(str(n)+". "+d["situation"],heading),para("Venk: "+d["avoid"]),para("Vietoj to: "+d["say"]),para("Kodėl: "+d["why"])])
-            if i==17: story += [para(str(n)+". "+x) for n,x in enumerate(report["rules"],1)]
-            if i==18: story.extend([para("Simbolinis laiškas, ne tikrų vaiko minčių perteikimas."),para(report["letter"])])
+    for i,s in enumerate(report["sections"],1):
+        if i>15: break
+        story.extend([para(str(i)+". "+SECTIONS[i-1][0],heading),para(s["text"])])
+        if i==8:
+            for n,d in enumerate(report["dialogues"],1):
+                story.extend([para(str(n)+". "+d["situation"],heading),para("Venk: "+d["avoid"]),para("Vietoj to: "+d["say"]),para("Kodėl: "+d["why"])])
     SimpleDocTemplate(out,pagesize=A4,leftMargin=48,rightMargin=48,topMargin=48,bottomMargin=48).build(story)
     return out.getvalue()
 def init_commerce(app,calculate):
@@ -158,8 +151,7 @@ def init_commerce(app,calculate):
     def pdf(oid):
         r=order_access(oid)
         if r["state"]!="complete" or not r["report"]: abort(404)
-        memo=request.args.get("memo")=="1"
-        return send_file(io.BytesIO(pdf_bytes(json.loads(r["payload"]),json.loads(r["report"]),memo)),mimetype="application/pdf",as_attachment=request.args.get("view")!="1",download_name="auksines-taisykles.pdf" if memo else "mano-vaikas-ir-as.pdf")
+        return send_file(io.BytesIO(pdf_bytes(json.loads(r["payload"]),json.loads(r["report"]))),mimetype="application/pdf",as_attachment=request.args.get("view")!="1",download_name="mano-vaikas-ir-as.pdf")
     @app.delete("/api/staging/order/<oid>")
     def remove(oid):
         order_access(oid)
