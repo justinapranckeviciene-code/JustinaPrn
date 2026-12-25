@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { z } from 'zod';
 import { InputSchema } from '../contracts';
-import { generateGuardedReading, aiReady } from '../guarded.server';
+import { generateGuardedReading, aiReady, budgetSnapshot, hasReadingCapacity } from '../guarded.server';
 import { commerceStore } from './store.server';
-import { acceptPayment, allowance, carryLegacyQuota, createOrder, digest, fulfill, grantOwnerOrder, publicOrder, same, verifySignature, type Order } from './core.server';
+import { acceptPayment, allowance, accountAllowance, carryLegacyQuota, createOrder, digest, fulfill, grantOwnerOrder, publicOrder, same, verifySignature, type Order } from './core.server';
 
 import { hasOwnerAccess, loginDeliveryFailure, authEnabled, accountSession, startLogin, finishLogin, loginConfirmation, confirmLogin, completeLogin, loginPending, loginRequestedAt, qaEmailLink, rememberedAccount, resumeLogin, forgetRemembered, clearLogin } from './auth.server';
 
@@ -48,7 +48,10 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
   const generate = qa
     ? async () => ({ ok: true as const, reading: { direct: 'BANDOMOJI INTERPRETACIJA. AI užklausa nesiųsta.', story: 'Mokėjimo ir limito patikra.', next: 'Tai bandymo rezultatas.', caution: 'Bandomoji versija.', followups: [] } })
     : generateGuardedReading;
-  const view = (order: Order) => ({ ...publicOrder(order), ...(!live ? { paymentUrl: null } : {}) });
+  const view = async (order: Order) => {
+    const paymentAvailable = live && order.state === 'payment' && await hasReadingCapacity(order.input, env);
+    return { ...publicOrder(order), paymentAvailable, ...(!paymentAvailable ? { paymentUrl: null } : {}) };
+  };
   try {
     if (url.pathname === `${BASE}/webhook`) {
       if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
@@ -126,7 +129,8 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
     if (url.pathname === `${BASE}/access` && request.method === 'GET') {
       if (account) await carryLegacyQuota(store, account.owner, browser.owner);
       return json({ deviceToken, authRequired: required, signedIn: Boolean(account), ownerAccess, email: account?.masked, rememberedEmail: required && !account ? await rememberedAccount(request,secret,store) : null, loginPending: required && !account && loginPending(request, secret), loginRequestedAt: required && !account ? loginRequestedAt(request,secret) : null,
-        remaining: owner ? await allowance(store, owner, required ? owner : network) : 0,
+        remaining: owner ? (required ? await accountAllowance(store, owner, browser.owner) : await allowance(store, owner, network)) : 0,
+        ...(ownerAccess && live ? { ownerBudget: await budgetSnapshot().catch(() => null) } : {}),
         ready: qa || aiReady(env), preview: !live, testAuth: qaAuthEnabled(env) }, 200, headers);
     }
     // Every browser mutation is same-origin, JSON-only, and cookie-bound.
@@ -177,9 +181,10 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
       if (raw.length > 5000) return json({}, 413);
       const { requestId, input } = z.object({ requestId: z.string().uuid(), input: InputSchema }).strict().parse(JSON.parse(raw));
       const id = digest(secret, `order:${owner}:${requestId}`);
-      const order = await createOrder(store, owner, network, id, input, Date.now(), required, ownerAccess);
+      if (!qa && !await hasReadingCapacity(input, env)) return json({error: 'Vykdomi techniniai darbai. Pabandyk vėliau.'}, 503, headers);
+      const order = await createOrder(store, owner, network, id, input, Date.now(), required, ownerAccess, required ? browser.owner : undefined);
       if (order.state === 'ready') await fulfill(store, id, generate);
-      return json(view((await store.read<Order>(`order/${id}`))!.value), 200, headers);
+      return json(await view((await store.read<Order>(`order/${id}`))!.value), 200, headers);
     }
     const match = url.pathname.match(/^\/api\/tarot\/orders\/([a-f0-9]{64})(\/retry)?$/);
     if (match) {
@@ -194,7 +199,7 @@ export async function commerceHttp(request: Request): Promise<Response | null> {
         if (request.method !== 'POST') return json({}, 405);
         await fulfill(store, id, generate, true);
       } else if (request.method !== 'GET') return json({}, 405);
-      return json(view((await store.read<Order>(`order/${id}`))!.value), 200, headers);
+      return json(await view((await store.read<Order>(`order/${id}`))!.value), 200, headers);
     }
     return json({}, 404);
   } catch (e) {
