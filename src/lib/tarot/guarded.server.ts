@@ -3,7 +3,7 @@ import { DECK, SPREAD_POSITIONS } from "./deck";
 import { InputSchema, type InterpretResult } from "./contracts";
 import { INSTRUCTIONS, jsonSchema } from "./prompt";
 import { callDirectOpenAI } from "./openai.server";
-import { mutateWallet } from "./wallet.server";
+import { blobLedger, mutateWallet } from "./wallet.server";
 import {
   claim,
   settle,
@@ -13,6 +13,7 @@ import {
   inputTokenBound,
   OUTPUT_TOKEN_CEILING,
   PRICE_REVIEW_UNTIL,
+  LIMIT_MICRO_EUR, emptyWallet,
 } from "./wallet-core";
 
 export function aiReady(env = process.env): boolean {
@@ -22,6 +23,33 @@ export function aiReady(env = process.env): boolean {
     Boolean((env["OPENAI_API_KEY"] || env["poen_ai_key"] || env["taro"]) && env["BLOB_READ_WRITE_TOKEN"]) &&
     Date.now() < Date.parse(PRICE_REVIEW_UNTIL)
   );
+}
+function readingData(input: ReturnType<typeof InputSchema.parse>) {
+  return {
+    question: input.question,
+    cards: input.cards.map((draw, i) => {
+      const card = DECK.find((card) => card.id === draw.id)!;
+      return {
+        name: `${card.name} (${card.nameEn})`,
+        position: SPREAD_POSITIONS[i]!,
+      };
+    }),
+  };
+}
+export async function budgetSnapshot(now = new Date()) {
+  const wallet = (await blobLedger().read())?.wallet ?? emptyWallet();
+  const month = monthKey(now);
+  const spent = wallet.spent[month] ?? 0;
+  const reserved = Object.values(wallet.pending).reduce((sum, p) => sum + p.reserve, 0);
+  return { month, limit: LIMIT_MICRO_EUR, spent, reserved, remaining: Math.max(0, LIMIT_MICRO_EUR-spent-reserved), requests: wallet.usage?.[month]?.requests ?? 0, fault: wallet.fault, reviewUntil: PRICE_REVIEW_UNTIL };
+}
+export async function hasReadingCapacity(input: ReturnType<typeof InputSchema.parse>, env = process.env) {
+  if (!aiReady(env)) return false;
+  try {
+    const budget = await budgetSnapshot();
+    const bound = inputTokenBound({data: readingData(input), INSTRUCTIONS, jsonSchema});
+    return !budget.fault && budget.remaining >= chargeMicroEur(bound, OUTPUT_TOKEN_CEILING);
+  } catch { return false; }
 }
 export async function generateGuardedReading(
   input: unknown,
@@ -36,16 +64,7 @@ export async function generateGuardedReading(
   if (!aiReady(env)) return fail("AI interpretacijos dar ruošiamos.");
   const parsed = InputSchema.safeParse(input);
   if (!parsed.success || !clientAddress) return fail("Patikrink klausimą ir kortas.");
-  const data = {
-    question: parsed.data.question,
-    cards: parsed.data.cards.map((draw, i) => {
-      const card = DECK.find((card) => card.id === draw.id)!;
-      return {
-        name: `${card.name} (${card.nameEn})`,
-        position: SPREAD_POSITIONS[i]!,
-      };
-    }),
-  };
+  const data = readingData(parsed.data);
   const id = randomUUID();
   const client = createHmac("sha256", env["BLOB_READ_WRITE_TOKEN"]!)
     .update(clientAddress)
