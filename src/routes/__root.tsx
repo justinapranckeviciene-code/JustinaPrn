@@ -118,6 +118,17 @@ function RootShell({ children }: { children: ReactNode }) {
 
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
+  useEffect(() => {
+    // Official Vercel HTML analytics script, production host only.
+    // Never send question, email, cards, order IDs or payment details.
+    if (window.location.hostname !== "mom-justina-taro.vercel.app") return;
+    if (document.getElementById("taro-web-analytics")) return;
+    const script = document.createElement("script");
+    script.id = "taro-web-analytics";
+    script.src = "/_vercel/insights/script.js";
+    script.defer = true;
+    document.head.appendChild(script);
+  }, []);
 
   return (
     <QueryClientProvider client={queryClient}>

@@ -35,6 +35,37 @@ export async function allowance(store: Store, owner: string, network: string) {
   const [a, b] = await Promise.all([store.read<Quota>(`quota/${owner}`), store.read<Quota>(`quota/${network}`)]);
   return Math.max(0, 3 - Math.max(a?.value.free.length ?? 0, b?.value.free.length ?? 0));
 }
+// A signed browser identifier is a second, server-side lifetime allowance.
+// Independent devices on shared Wi-Fi remain independent. Historical account
+// and legacy visitor allowances are preserved; the new device counter is separate.
+async function deviceFree(store: Store, device: string) {
+  const [legacy, current] = await Promise.all([store.read<Quota>(`quota/${device}`), store.read<Quota>(`devicequota/${device}`)]);
+  return new Set([...(legacy?.value.free ?? []), ...(current?.value.free ?? [])]);
+}
+export async function accountAllowance(store: Store, owner: string, device: string) {
+  const [remaining, used] = await Promise.all([allowance(store, owner, owner), deviceFree(store, device)]);
+  return Math.max(0, Math.min(remaining, 3 - used.size));
+}
+async function reserveAccountFree(store: Store, owner: string, device: string | undefined, id: string) {
+  if (!device) return reserveFree(store, owner, id);
+  const old = await store.read<Quota>(`quota/${device}`);
+  const account = await store.read<Quota>(`quota/${owner}`);
+  if (account?.value.free.includes(id)) return true;
+  if ((account?.value.free.length ?? 0) >= 3) return false;
+  const key = `devicequota/${device}`;
+  const allowed = await change<Quota, boolean>(store, key, () => ({free: [], recent: []}), q => {
+    const used = new Set([...(old?.value.free ?? []), ...q.free]);
+    if (used.has(id)) return true;
+    if (used.size >= 3) return false;
+    q.free.push(id); return true;
+  });
+  if (!allowed) return false;
+  if (await reserveFree(store, owner, id)) return true;
+  // A concurrent request on another device used the account's last credit.
+  // Return this device's unused reservation without touching successful grants.
+  await change<Quota, void>(store, key, () => ({free: [], recent: []}), q => { q.free = q.free.filter(x => x !== id); });
+  return false;
+}
 export async function carryLegacyQuota(store: Store, account: string, visitor: string) {
   const old = await store.read<Quota>(`quota/${visitor}`);
   await change<Quota, void>(store, `quota/${account}`, () => ({ free: [], recent: [] }), q => {
@@ -56,14 +87,14 @@ export async function grantOwnerOrder(store: Store, id: string, owner: string) {
     return {...order};
   });
 }
-export async function createOrder(store: Store, owner: string, network: string, id: string, input: Input, now = Date.now(), account = false, ownerAccess = false) {
+export async function createOrder(store: Store, owner: string, network: string, id: string, input: Input, now = Date.now(), account = false, ownerAccess = false, device?: string) {
   const existing = await store.read<Order>(`order/${id}`);
   if (existing) {
     if (existing.value.owner !== owner || JSON.stringify(existing.value.input) !== JSON.stringify(input)) throw new Error('Request mismatch');
     if(ownerAccess && existing.value.state==='payment')return grantOwnerOrder(store,id,owner);
     if (existing.value.state !== 'created') return existing.value;
     const complimentary=ownerAccess || Boolean(existing.value.ownerAccess);
-    const free = !complimentary && (account || await reserveFree(store, network, id)) && await reserveFree(store, owner, id);
+    const free = !complimentary && (account ? await reserveAccountFree(store, owner, device, id) : await reserveFree(store, network, id) && await reserveFree(store, owner, id));
     return change<Order, Order>(store, `order/${id}`, () => existing.value, order => {
       if (order.state === 'created') { order.free = free;order.ownerAccess=complimentary; order.state = complimentary || free ? 'ready' : 'payment'; }
       return { ...order };
@@ -78,8 +109,8 @@ export async function createOrder(store: Store, owner: string, network: string, 
   const initial: Order = { id, owner, input, created: now, state: 'created', attempt: 0, ...(ownerAccess ? {ownerAccess:true} : {}) };
   // One contender creates the immutable question before quota allocation.
   try { await store.write(`order/${id}`, initial); }
-  catch (e) { if (!store.conflict(e)) throw e; return createOrder(store, owner, network, id, input, now, account, ownerAccess); }
-  const free = !ownerAccess && (account || await reserveFree(store, network, id)) && await reserveFree(store, owner, id);
+  catch (e) { if (!store.conflict(e)) throw e; return createOrder(store, owner, network, id, input, now, account, ownerAccess, device); }
+  const free = !ownerAccess && (account ? await reserveAccountFree(store, owner, device, id) : await reserveFree(store, network, id) && await reserveFree(store, owner, id));
   return change<Order, Order>(store, `order/${id}`, () => initial, order => {
     if (order.state === 'created') { order.free = free; order.state = order.ownerAccess || free ? 'ready' : 'payment'; }
     return { ...order };

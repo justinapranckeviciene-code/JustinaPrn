@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createOrder, allowance, carryLegacyQuota, grantOwnerOrder, acceptPayment, fulfill, digest, verifySignature, PAYMENT_LINK_ID, type Order } from './core.server';
+import { createOrder, allowance, accountAllowance, carryLegacyQuota, grantOwnerOrder, acceptPayment, fulfill, digest, verifySignature, PAYMENT_LINK_ID, type Order } from './core.server';
 import type { Store } from './store.server';
 import { usageChargeMicroEur, chargeMicroEur } from '../wallet-core';
 
@@ -179,5 +179,31 @@ describe('server-granted owner readings',()=>{
     for(let n=0;n<3;n++)await createOrder(store,owner,network,id(n),input,Date.now(),true,false);
     const o=await createOrder(store,owner,network,id(3),input,Date.now(),true,false);
     expect(o.state).toBe('payment');expect(o.ownerAccess).not.toBe(true);
+  });
+});
+
+describe('signed device free-reading allowance', () => {
+  it('does not renew the three free questions by switching verified accounts in one browser', async () => {
+    const store = memory(), device = id(900), another = id(901);
+    for(let n=0;n<3;n++) expect((await createOrder(store,owner,network,id(910+n),input,Date.now(),true,false,device)).free).toBe(true);
+    expect(await accountAllowance(store,another,device)).toBe(0);
+    expect((await createOrder(store,another,network,id(913),input,Date.now(),true,false,device)).state).toBe('payment');
+    expect((await createOrder(store,another,network,id(914),input,Date.now(),true,false,id(902))).free).toBe(true);
+    expect((await createOrder(store,owner,network,id(915),input,Date.now(),true,false,id(903))).state).toBe('payment');
+  });
+  it('caps concurrent different verified accounts on one browser and preserves owner access', async () => {
+    const store=memory(), device=id(920);
+    const orders=await Promise.all(Array.from({length:8},(_,n)=>createOrder(store,id(930+n),network,id(940+n),input,Date.now(),true,false,device)));
+    expect(orders.filter(o=>o.free)).toHaveLength(3);
+    const complimentary=await createOrder(store,owner,network,id(950),input,Date.now(),true,true,device);
+    expect(complimentary.ownerAccess).toBe(true);
+    expect(complimentary.state).toBe('ready');
+  });
+  it('keeps legacy device credits and does not reset them', async () => {
+    const store=memory(), device=id(960);
+    await store.write(`quota/${device}`,{free:[id(961),id(962)],recent:[]});
+    expect(await accountAllowance(store,owner,device)).toBe(1);
+    expect((await createOrder(store,owner,network,id(963),input,Date.now(),true,false,device)).free).toBe(true);
+    expect((await createOrder(store,id(964),network,id(965),input,Date.now(),true,false,device)).state).toBe('payment');
   });
 });
