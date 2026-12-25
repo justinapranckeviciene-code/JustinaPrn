@@ -34,7 +34,8 @@ type OrderView = {
   state: string; free: boolean; paid: boolean; retryable: boolean;
   paymentUrl: string | null; result?: InterpretResult;
 };
-type Access = { ownerAccess?:boolean; remaining: number; ready: boolean; preview: boolean; authRequired?: boolean; signedIn?: boolean; email?: string; loginPending?: boolean; loginRequestedAt?: number | null; testAuth?: boolean; rememberedEmail?: string | null };
+type OwnerBudget = {month:string; limit:number; spent:number; reserved:number; remaining:number; requests:number; fault:boolean; reviewUntil:string};
+type Access = { ownerBudget?: OwnerBudget | null; ownerAccess?:boolean; remaining: number; ready: boolean; preview: boolean; authRequired?: boolean; signedIn?: boolean; email?: string; loginPending?: boolean; loginRequestedAt?: number | null; testAuth?: boolean; rememberedEmail?: string | null };
 type AiState =
   | { status: "idle" }
   | { status: "loading" }
@@ -61,6 +62,7 @@ function Index() {
   const [access, setAccess] = useState<Access | null>(null);
   const [email, setEmail] = useState('');
   const [loginStatus, setLoginStatus] = useState('');
+  const [paymentCopyStatus, setPaymentCopyStatus] = useState('');
   const [loginLinkFailed,setLoginLinkFailed] = useState(false);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginCode, setLoginCode] = useState('');
@@ -226,6 +228,20 @@ function Index() {
         </aside>}
         <p className="mt-5 text-center text-sm text-gold">Pirmi 3 klausimai nemokami. Kiekvienas kitas – 4,99 €.</p>
         {access && (!access.authRequired || access.signedIn) && <p className="mt-2 text-center text-sm text-muted-foreground">{access.ownerAccess ? 'Savininkės prieiga · be apmokėjimo' : `Liko nemokamų klausimų: ${access.remaining} iš 3.`}</p>}
+        {access?.ownerAccess && !access.preview && <details className="mt-4 rounded-xl border border-gold/30 bg-card/60 p-4 text-sm">
+          <summary className="cursor-pointer font-semibold text-gold">Mano TARO statistika</summary>
+          {access.ownerBudget ? <div className="mt-3 space-y-2">
+            <p>Mėnuo: {access.ownerBudget.month}</p>
+            <p>AI užklausos su patvirtinta apskaita: <strong>{access.ownerBudget.requests}</strong></p>
+            <p>Vidinė mėnesio riba: {(access.ownerBudget.limit/1e6).toFixed(2)} €</p>
+            <p>Apskaityta: {(access.ownerBudget.spent/1e6).toFixed(2)} €</p>
+            <p>Rezervuota: {(access.ownerBudget.reserved/1e6).toFixed(2)} €</p>
+            <p className="text-gold">Liko vidiniame biudžete: <strong>{(access.ownerBudget.remaining/1e6).toFixed(2)} €</strong></p>
+            {access.ownerBudget.fault && <p role="alert">AI apskaita sustabdyta – reikalinga techninė patikra.</p>}
+            <p className="text-xs text-muted-foreground">Tai vidinė apskaita, ne faktinis OpenAI sąskaitos kreditas ar unikalių lankytojų skaičius.</p>
+          </div> : <p className="mt-3 text-muted-foreground">Apskaitos duomenų nepavyko gauti.</p>}
+          <button type="button" className="mt-3 text-gold underline" onClick={()=>void refreshAccess().catch(()=>{})}>Atnaujinti statistiką</button>
+        </details>}
         {access?.preview && <p className="mt-3 text-center text-sm text-gold">BANDOMOJI VERSIJA. {access.testAuth ? 'Laiškai imituojami. ' : ''}AI užklausos ir tikri mokėjimai nevykdomi.</p>}
         {access?.authRequired && (
           <section className="mt-5 rounded-xl border border-gold/30 bg-card/60 p-4 text-sm" aria-label="El. pašto patvirtinimas">
@@ -344,7 +360,16 @@ function Index() {
               <div className="mt-8 rounded-xl border border-gold/40 bg-card/60 p-5 text-center" role="status">
                 <p>Nemokami klausimai išnaudoti. Viena interpretacija – 4,99 €.</p>
                 <p className="mt-2 text-sm text-muted-foreground">Klausimas ir kortos išsaugoti. Po patvirtinto apmokėjimo atsakymas bus paruoštas automatiškai. Tai vienkartinis mokėjimas.</p>
-                {order.paymentUrl ? <a href={order.paymentUrl} className="mt-4 inline-flex min-h-12 w-full items-center justify-center rounded-md bg-primary px-5 font-semibold text-primary-foreground">APMOKĖTI 4,99 €</a> : <p className="mt-4 text-sm">Bandomoji versija: tikri mokėjimai išjungti.</p>}
+                {order.paymentUrl ? <>
+                  <a href={order.paymentUrl} className="mt-4 inline-flex min-h-12 w-full items-center justify-center rounded-md bg-primary px-5 font-semibold text-primary-foreground">APMOKĖTI 4,99 €</a>
+                  <details className="mt-3 text-xs text-muted-foreground">
+                    <summary className="cursor-pointer text-gold underline">Mokėjimo langas neatsidaro?</summary>
+                    <p className="mt-2">Jei Instagram naršyklė neatidaro Stripe, nukopijuok šią nuorodą ir atidaryk Chrome arba Safari. Apmokėjusi sugrįžk į šį TARO langą – klausimas čia išsaugotas. Nemokėk antrą kartą.</p>
+                    <input aria-label="Mokėjimo nuoroda" readOnly value={order.paymentUrl} onFocus={e=>e.currentTarget.select()} className="mt-2 w-full rounded-md border border-border bg-card px-2 py-2 text-xs" />
+                    <button type="button" className="mt-2 text-gold underline" onClick={async()=>{try{await navigator.clipboard.writeText(order.paymentUrl!);setPaymentCopyStatus('Nuoroda nukopijuota.');}catch{setPaymentCopyStatus('Pažymėk nuorodą ir nukopijuok ranka.');}}}>Kopijuoti mokėjimo nuorodą</button>
+                    <p role="status">{paymentCopyStatus}</p>
+                  </details>
+                </> : <p className="mt-4 text-sm">{access?.preview ? 'Bandomoji versija: tikri mokėjimai išjungti.' : 'Mokėjimas laikinai nepasiekiamas. Klausimas išsaugotas – grįžk vėliau.'}</p>}
               </div>
             )}
             {order?.paid && ai.status !== 'done' && <p className="mt-4 text-center text-sm text-gold">Apmokėta. Dar kartą mokėti nereikia. Šis mokėjimas skirtas išsaugotam klausimui.</p>}
